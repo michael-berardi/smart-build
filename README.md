@@ -1,5 +1,14 @@
 # Smart Build
 
+[![Latest release](https://img.shields.io/github/v/release/michael-berardi/smart-build?style=flat-square&label=release)](https://github.com/michael-berardi/smart-build/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![Dependencies](https://img.shields.io/badge/dependencies-0_%C2%B7_no_daemon-555?style=flat-square)](#how-it-works)
+
+**Run heavy builds across terminals and coding agents without grinding your machine to a halt.**
+
+[Install](#install) · [Use](#use) · [When to use it](#when-to-use-it) · [How it works](#how-it-works) · [Privacy](#privacy)
+
 A per-user queue for heavy builds and tests on macOS and Linux. Use it when several
 terminals or coding agents share a machine: cap concurrent builds, serialize each
 Git work tree, and share identical queued commands with `--coalesce`.
@@ -101,6 +110,8 @@ why, for example a missing `--cwd`), `126`/`127` the command could not be run, a
 signal N. When Smart Build itself is interrupted, or Ctrl-C ends the command, Smart Build ends by that same signal, so
 a shell loop around it stops as it would without Smart Build.
 
+If Smart Build stopped parallel agents from thrashing your CPU, starring the repo helps others find it. Rough edges → [open an issue](https://github.com/michael-berardi/smart-build/issues).
+
 ## When to use it
 
 Wrap commands that need a lot of CPU or memory for a while: production builds (`next build`, `astro build`,
@@ -170,8 +181,10 @@ location. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT
+[MIT](LICENSE).
 
 ---
+
+**Works well with** [TrimReaper](https://github.com/michael-berardi/TrimReaper) (safe agent disk cleanup) · [Gauss](https://github.com/michael-berardi/gauss) (minimal harness) · [Steak Pi](https://github.com/michael-berardi/steak-pi) (Pi subagents) · [All projects →](https://github.com/michael-berardi)
 
 Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/smart-build/): free, private, open-source tools for working with AI agents.
