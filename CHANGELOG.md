@@ -17,9 +17,11 @@ longer needed. Commands, options, exit statuses, output, the state folder and th
 - The command line kept in tickets and the event log masks every URL password, not only the first in an argument, and
   a secret option that directly follows another one (`--auth --password=...`).
 - `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
-  signals at once, and a reader that is only slow receives all output.
+  signals at once, and a reader that is only slow receives all output. The turn is given back as soon as the command
+  has ended, so a paused reader keeps no other build waiting.
 - With standard input, output or error closed by the caller, their numbers no longer go to lock files.
-- A failed or interrupted install or upgrade puts the earlier version back.
+- A failed or interrupted install or upgrade puts the earlier version back and leaves no files behind. `smart-build
+  update` passes a stop signal on to the installer and waits for that.
 
 ### Removed
 - The Python package, with its `smart_build.queue.Lease` embedding API and the uv and pipx installs. Embed the queue

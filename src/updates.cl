@@ -211,7 +211,8 @@ fn install(r: &Release, log: String) -> String {
     let want = checksum_for("install.sh", sums.unwrap());
     if want == "" || std::crypto::sha256::str(text.clone()) != want { return "install.sh does not match the release's SHA256SUMS; nothing was installed"; }
     let folder = std::path::join(std::env::temp_dir(), format!("smart-build-update-{}-{}", os::pid(), os::random_hex()));
-    if !os::mkdir_new(folder.clone()) { return format!("no temporary folder: {}", os::last_error()); }
+    os::hold_signals(true);  // from here a stop signal waits until the installer has put things back and the folder is gone
+    if !os::mkdir_new(folder.clone()) { os::hold_signals(false); return format!("no temporary folder: {}", os::last_error()); }
     let path = format!("{}/install.sh", folder);
     let mut code: i64 = 1;
     if os::write_private(path.clone(), text) {
@@ -223,6 +224,8 @@ fn install(r: &Release, log: String) -> String {
         code = os::run_script(path, log);
     }
     let _gone = std::fs::remove_dir_all(folder);
+    if os::interrupted() != 0 { os::die_by(os::interrupted()); }
+    os::hold_signals(false);
     if code != 0 { return format!("the installer failed with exit status {}", code); }
     ""
 }

@@ -34,11 +34,13 @@ extern "C" {
     #[axiom] pub fn sb_total_memory() -> i64;
     #[axiom] pub fn sb_available_memory() -> i64;
     #[axiom] pub fn sb_catch_signals();
+    #[axiom] pub fn sb_hold_signals(on: bool);
     #[axiom] pub fn sb_interrupted() -> i64;
     #[axiom] pub fn sb_die_by(sig: i64);
     #[axiom] pub fn sb_arg(value: String);
     #[axiom] pub fn sb_setenv(name: String, value: String, overwrite: bool);
     #[axiom] pub fn sb_run(cwd: String, timeout: f64, grace: f64, out_log: String, err_log: String) -> bool;
+    #[axiom] pub fn sb_show_rest(deadline: f64) -> i64;
     #[axiom] pub fn sb_out_exit() -> i64;
     #[axiom] pub fn sb_out_signal() -> i64;
     #[axiom] pub fn sb_out_child_signal() -> i64;
@@ -90,11 +92,13 @@ pub fn cpus() -> i64 { unsafe { sb_cpus() } }
 pub fn total_memory() -> i64 { unsafe { sb_total_memory() } }
 pub fn available_memory() -> i64 { unsafe { sb_available_memory() } }
 pub fn catch_signals() { unsafe { sb_catch_signals(); } }
+pub fn hold_signals(on: bool) { unsafe { sb_hold_signals(on); } }
 pub fn interrupted() -> i64 { unsafe { sb_interrupted() } }
 pub fn die_by(sig: i64) { unsafe { sb_die_by(sig); } }
 pub fn push_arg(value: String) { unsafe { sb_arg(value); } }
 pub fn setenv(name: String, value: String, overwrite: bool) { unsafe { sb_setenv(name, value, overwrite); } }
 pub fn run(cwd: String, timeout: f64, grace: f64, out_log: String, err_log: String) -> bool { unsafe { sb_run(cwd, timeout, grace, out_log, err_log) } }
+pub fn show_rest(deadline: f64) -> i64 { unsafe { sb_show_rest(deadline) } }
 pub fn out_exit() -> i64 { unsafe { sb_out_exit() } }
 pub fn out_signal() -> i64 { unsafe { sb_out_signal() } }
 pub fn out_child_signal() -> i64 { unsafe { sb_out_child_signal() } }

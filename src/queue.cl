@@ -23,7 +23,7 @@ pub fn default_state() -> String {
     let chosen = os::env("SMART_BUILD_STATE_DIR");
     if chosen != "" { return tidy(expand(chosen)); }
     let base = os::env("XDG_STATE_HOME");
-    if base != "" { return tidy(std::path::join(base, "smart-build")); }
+    if base != "" { return tidy(expand(std::path::join(base, "smart-build"))); }
     tidy(std::path::join(std::env::home_dir(), ".local/state/smart-build"))
 }
 /// One spelling per path, the one 0.x used: no trailing or doubled "/" and no "." parts. A nested build recognizes the
@@ -71,7 +71,12 @@ fn git_top(directory: String) -> String {
 
 /// The name 0.x gives the same lock, so the two versions exclude each other. The hash carries the identity.
 pub fn lock_name(key: String) -> String {
-    format!("{}-{}.lock", os::lock_stem(std::path::file_name(key.clone())), std::crypto::sha256::str(key).slice(0, 16))
+    // The last part that says something: an empty one or a "." is none.
+    let parts = key.split("/");
+    let mut i = parts.len();
+    let mut last = "";
+    while i > 0 && last == "" { i = i - 1; if parts[i] != "." { last = parts[i].clone(); } }
+    format!("{}-{}.lock", os::lock_stem(last), std::crypto::sha256::str(key).slice(0, 16))
 }
 
 /// Everything one build serializes on. The second value is "" or why the directory is refused.

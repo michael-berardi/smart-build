@@ -6,6 +6,7 @@ import os
 import pty
 import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -142,6 +143,27 @@ class Updates(unittest.TestCase):
         result = self.cli("update", FAKE_INSTALLER_EXIT="7")
         self.assertEqual(result.returncode, 2)
         self.assertIn("exit status 7", result.stderr)
+
+    def test_a_stop_signal_waits_for_the_installer_to_put_things_back(self):
+        script = b"""#!/bin/sh
+trap 'sleep 0.3; echo back > "$SMART_BUILD_HOME/back"; exit 143' TERM
+echo $$ > "$SMART_BUILD_HOME/started"
+sleep 60
+"""
+        self.server.files.update({"install.sh": script, "SHA256SUMS": f"{hashlib.sha256(script).hexdigest()}  install.sh\n".encode()})
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        proc = subprocess.Popen([str(self.binary), "update"], env=self.env(TMPDIR=str(scratch)), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.kill)
+        end = time.time() + 20
+        while time.time() < end and not (self.home / "started").exists():
+            time.sleep(0.02)
+        self.assertEqual(len(list(scratch.iterdir())), 1)
+        time.sleep(0.2)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(20), -signal.SIGTERM)
+        self.assertEqual(((self.home / "back").read_text(), list(scratch.iterdir())), ("back\n", []))
+        self.assertRaises(ProcessLookupError, os.kill, int((self.home / "started").read_text()), 0)
 
     def test_a_copy_not_from_the_installer_is_never_replaced(self):
         result = self.cli("update", binary=BINARY)

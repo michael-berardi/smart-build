@@ -355,6 +355,10 @@ void sb_catch_signals(void) {
     handle(SIGPIPE, SIG_IGN);
     for (size_t i = 0; i < COUNT(FORWARDED); i++) if (!is_ignored(FORWARDED[i])) handle(FORWARDED[i], on_forwarded);
 }
+/* The same for a stretch that must not be cut short, ended by off. */
+void sb_hold_signals(bool on) {
+    for (size_t i = 0; i < COUNT(FORWARDED); i++) if (!is_ignored(FORWARDED[i])) handle(FORWARDED[i], on ? on_forwarded : SIG_DFL);
+}
 int64_t sb_interrupted(void) { return first_signal; }
 /* End by the signal, so a shell loop stops the way it does for any other command. */
 void sb_die_by(int64_t sig) {
@@ -409,6 +413,37 @@ int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
     }
     close(fd);
     return offset;
+}
+
+/* What a shared build's reader has not taken by the time the command ends. The build gives its turn back first, and only
+ * then is the rest delivered from the logs, so a paused reader keeps nobody waiting. */
+static struct { int fd; int64_t shown; } rest[2] = { { -1, 0 }, { -1, 0 } };
+/* 0 when all of it is delivered, 1 at the deadline (< 0 is none), 2 on a stop signal. */
+int64_t sb_show_rest(double deadline) {
+    char buf[65536];
+    int64_t how = 0;
+    for (;;) {
+        ssize_t have[2] = { 0, 0 };
+        struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
+        for (int i = 0; i < 2; i++) if (rest[i].fd >= 0) {
+            char one;
+            have[i] = pread(rest[i].fd, &one, 1, rest[i].shown);
+            if (have[i] > 0) fds[i + 1] = (struct pollfd){ i + 1, POLLOUT, 0 };
+        }
+        if (have[0] <= 0 && have[1] <= 0) break;
+        if (first_signal) { how = 2; break; }
+        double left = deadline < 0 ? 3600 : deadline - sb_mono();
+        if (left <= 0) { how = 1; break; }
+        if (poll(fds, 3, left > 3600 ? 3600000 : (int)(left * 1000) + 1) <= 0) continue;
+        if (fds[0].revents) drain_wake();
+        for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
+            ssize_t n = pread(rest[i].fd, buf, sizeof buf, rest[i].shown), w = n > 0 ? sink_some(i + 1, buf, (size_t)n) : -1;
+            if (w < 0) { close(rest[i].fd); rest[i].fd = -1; }  /* the reader is gone */
+            else rest[i].shown += w;
+        }
+    }
+    for (int i = 0; i < 2; i++) if (rest[i].fd >= 0) { close(rest[i].fd); rest[i].fd = -1; }
+    return how;
 }
 
 /* ---- this program ---- */
@@ -632,7 +667,7 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
     char *dir = cstr(cwd);
     if (logged) for (int i = 0; i < 2; i++) {
         char *p = cstr(i ? err_log : out_log);
-        logs[i] = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        logs[i] = open(p, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (logs[i] < 0 || pipe(pipes[i]) != 0) {
             fprintf(stderr, "smart-build: cannot open the shared output %s: %s\n", p, strerror(errno));
             free(p); free(dir); outcome.exit_code = 126; return false;
@@ -677,15 +712,20 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
     (void)!write(watch[1], "g", 1);  /* the command starts only now, once the terminal is its own */
 
     /* A slow reader of our output must not hold up the time limit, a signal or the other stream, so nothing here blocks:
-     * each stream is read again only once what it gave before has been passed on. */
+     * each stream is read again only once what it gave before has been passed on. When the command has ended, the pipes are
+     * emptied into the logs whether or not the reader keeps up; sb_show_rest() delivers what is behind. */
     static char pending[2][65536]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
-    bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true };
+    bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true }, late[2] = { false, false };
     double kill_at = 0, drain_until = 0;
     int status = 0;
     for (;;) {
         double now = sb_mono();
+        if (first_signal && !stopping) {
+            stopping = true; kill_at = now + grace;
+            begin_stop(group, first_signal);  /* also when the command itself has ended: what it left behind stops with us */
+            if (exited) drain_until = now + 1;
+        }
         if (!exited) {
-            if (first_signal && !stopping) { stopping = true; kill_at = now + grace; begin_stop(group, first_signal); }
             if (timeout >= 0 && !stopping && now - started >= timeout) {
                 outcome.timed_out = true; stopping = true; kill_at = now + grace;
                 begin_stop(group, SIGTERM);
@@ -711,15 +751,16 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
                 }
                 continue;
             } else if (done == group) exited = true;
-            if (exited) drain_until = sb_mono() + (stopping ? 1 : 5);
+            if (exited) {
+                drain_until = sb_mono() + (stopping ? 1 : 5);
+                for (int i = 0; i < 2; i++) if (left[i]) { late[i] = true; left[i] = 0; }
+            }
         }
-        /* What a reader is merely slow to take is kept for it, however long that lasts. Otherwise the output ends five
-         * seconds after the command, or one after a stop: something left behind may hold the pipes open for good. */
-        bool unread = left[0] || left[1], slow = unread && !stopping && !first_signal;
-        if (exited && !open_out[0] && !open_out[1] && !unread) break;
-        if (exited && !slow && sb_mono() >= drain_until) break;
-        double wait = exited && !slow ? drain_until - sb_mono() : -1;
-        if (exited && !slow && wait < 0) wait = 0;
+        /* The output ends when the pipes close, or five seconds after the command (one after a stop): something left behind
+         * may hold them open for good. */
+        if (exited && ((!open_out[0] && !open_out[1]) || sb_mono() >= drain_until)) break;
+        double wait = exited ? drain_until - sb_mono() : -1;
+        if (exited && wait < 0) wait = 0;
         if (!exited && timeout >= 0 && !stopping) wait = started + timeout - now;
         if (!exited && stopping && !killed) wait = kill_at - now;
         int ms = wait < 0 ? -1 : wait > 3600 ? 3600000 : (int)(wait * 1000) + 1;
@@ -728,22 +769,25 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
             if (left[i]) fds[i + 1] = (struct pollfd){ i + 1, POLLOUT, 0 };
             else if (open_out[i]) fds[i + 1] = (struct pollfd){ pipes[i][0], POLLIN, 0 };
         }
-        double asleep = sb_mono();
-        int ready = poll(fds, 3, ms);
-        if (exited && slow) drain_until += sb_mono() - asleep;
-        if (ready <= 0) continue;
+        if (poll(fds, 3, ms) <= 0) continue;
         if (fds[0].revents) drain_wake();
         for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
             if (left[i]) {
                 ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
-                if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; }
+                if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
                 continue;
             }
             ssize_t n = read(pipes[i][0], pending[i], sizeof pending[i]);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { open_out[i] = false; continue; }
             (void)write_all(logs[i], pending[i], (size_t)n);
-            if (sink_ok[i]) { from[i] = 0; left[i] = (size_t)n; }
+            if (!sink_ok[i] || late[i]) continue;
+            from[i] = 0; left[i] = (size_t)n;
+            for (struct pollfd out = { i + 1, POLLOUT, 0 }; exited && left[i] && poll(&out, 1, 0) > 0;) {
+                ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
+                if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
+            }
+            if (exited && left[i]) { late[i] = true; left[i] = 0; }
         }
     }
     if (tty >= 0) {
@@ -756,7 +800,10 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
         while (group_alive(group) && sb_mono() < end) pause_ms(20);
         if (group_alive(group)) killpg(group, SIGKILL);
     }
-    if (logged) for (int i = 0; i < 2; i++) { close(pipes[i][0]); close(logs[i]); }
+    if (logged) for (int i = 0; i < 2; i++) {
+        close(pipes[i][0]);
+        if (late[i] && sink_ok[i]) rest[i].fd = logs[i]; else close(logs[i]);
+    }
     close(watch[1]);
     outcome.duration = sb_mono() - started;
     outcome.child_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
@@ -863,6 +910,7 @@ int64_t sb_run_script(ClackString script, ClackString log) {
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
+        setpgid(0, 0);
         int null = open("/dev/null", O_RDONLY);
         if (null >= 0) dup2(null, 0);
         if (*l) {
@@ -875,7 +923,10 @@ int64_t sb_run_script(ClackString script, ClackString log) {
         _exit(127);
     }
     int status = 1 << 8;
-    if (pid > 0) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (pid > 0) setpgid(pid, pid);
+    /* A stop signal goes to the script and what it is running; it puts things back, and the caller cleans up after it. */
+    for (bool told = false; pid > 0 && waitpid(pid, &status, WNOHANG) == 0; pause_ms(20))
+        if (first_signal && !told) { told = true; killpg(pid, first_signal); }
     free(s); free(l);
     return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
 }

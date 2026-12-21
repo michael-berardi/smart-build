@@ -185,6 +185,7 @@ fn build(o: &Options) -> i32 {
     let sharing = l.ticket.coalesce_key != "";
     let out_log = if sharing { queue::run_path(state.clone(), id.clone(), "out") } else { "" };
     let err_log = if sharing { queue::run_path(state.clone(), id.clone(), "err") } else { "" };
+    let began = os::mono();
     let _ran = os::run(l.keys.cwd.clone(), o.timeout, o.grace, out_log, err_log);
     let code = os::out_exit();
     let signal = if os::out_signal() != 0 { format!("{}", os::out_signal()) } else { "null" };
@@ -196,6 +197,14 @@ fn build(o: &Options) -> i32 {
         os::quote(id), label, code, os::fixed(os::out_duration(), 3), waited, os::out_timed_out(), signal));
     queue::release(&mut l);
     updates::settle();  // this version has run a build: the installer's rollback copy can go
+    // The next build already has the turn. The time limit covers a reader that does not take the rest of the output, too.
+    let over = os::out_timed_out() || os::out_signal() != 0;
+    let shown = os::show_rest(if over { os::mono() + 0.5 } else if o.timeout >= 0.0 { began + o.timeout } else { -1.0 });
+    if shown == 2 { os::die_by(os::interrupted()); }
+    if shown == 1 && !over {
+        complain(format!("timed out after {}s waiting for the output to be read; the command ended with exit status {}", os::general(o.timeout), code));
+        return 124;
+    }
     finish(code)
 }
 

@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from test_smart_build import COMMAND, Harness, queue
+from test_smart_build import COMMAND, Harness, _alive, queue
 
 
 def lock_name_0x(key: str) -> str:
@@ -24,7 +24,8 @@ def lock_name_0x(key: str) -> str:
 
 class Names(Harness):
     def test_lock_files_are_named_as_in_0x(self) -> None:
-        labels = ["café", "Ünïcode-Ärger", "a" * 31 + "-bbb", "a" * 31 + ".bbb", "-.dots.-", "漢字 かな", "ΟΔΟΣ", "İstanbul", "Жук" * 15, "!!!", "x_Y.z"]
+        labels = ["café", "Ünïcode-Ärger", "a" * 31 + "-bbb", "a" * 31 + ".bbb", "-.dots.-", "漢字 かな", "ΟΔΟΣ", "İstanbul", "Жук" * 15, "!!!", "x_Y.z",
+                  "a/b/.", "a/.", "a/b/./", "a/b//", "/.", "/./", ".", "..", "a/..", "a/./b", "./", "//x//.//", "a/. ", "a/b/.c"]
         for label in labels:
             self.assertEqual(self.run_cli("-q", f"--project={label}", "--", "true").returncode, 0, label)
         made = {p.name for p in (self.state / "projects").iterdir()}
@@ -38,6 +39,13 @@ class Names(Harness):
             done = subprocess.run([*COMMAND, "--", "sh", "-c", f'echo "$SMART_BUILD_STATE_DIR_RESOLVED"; SMART_BUILD_STATE_DIR="{self.state}" {nested}'],
                                   cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual((done.returncode, done.stdout.split()), (0, [str(self.state), "nested"]), done.stderr)
+
+    def test_a_tilde_in_xdg_state_home_is_the_home_folder(self) -> None:
+        env = self.env(HOME=str(self.tmp), XDG_STATE_HOME="~/states/.")
+        del env["SMART_BUILD_STATE_DIR"]
+        done = subprocess.run([*COMMAND, "-q", "--", "sh", "-c", 'echo "$SMART_BUILD_STATE_DIR_RESOLVED"'], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout), (0, f"{self.tmp}/states/smart-build\n"), done.stderr)
+        self.assertEqual(list(self.work.iterdir()), [])
 
     def test_bytes_that_are_not_utf8_do_not_hide_a_build(self) -> None:
         command, release = self.gate()
@@ -71,6 +79,48 @@ class Output(Harness):
         proc.send_signal(signal.SIGTERM)
         self.assertEqual(proc.wait(20), -signal.SIGTERM)
         self.assertEqual(self.tickets(), [])
+
+    def ended_unread(self, *args: str) -> subprocess.Popen:
+        """A shared build whose command has ended while its reader still has not read a byte."""
+        proc = self.start("--coalesce", "-q", *args, "--", sys.executable, "-c", self.WRITER.replace("500000", "80000"), "0")
+        self.wait_for(lambda: '"finished"' in (self.state / "events.jsonl").read_text() if (self.state / "events.jsonl").exists() else False, what="the command to end")
+        return proc
+
+    def test_a_reader_that_stopped_does_not_keep_the_turn(self) -> None:
+        proc = self.ended_unread()
+        self.wait_for(lambda: not self.tickets(), timeout=5, what="the lease to be released")
+        done = self.run_cli("--slots", "1", "--max-wait", "2s", "-q", "--", "echo", "next")
+        self.assertEqual((done.returncode, done.stdout), (0, "next\n"), done.stderr)
+        self.assertIsNone(proc.poll())
+        self.assertEqual((len(proc.communicate(timeout=30)[0]), proc.returncode), (80000, 0))
+
+    def test_the_time_limit_also_ends_the_wait_for_a_reader(self) -> None:
+        began = time.monotonic()
+        proc = self.ended_unread("--timeout", "2s")
+        self.assertEqual(proc.wait(20), 124)
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertIn("timed out after 2s waiting for the output to be read; the command ended with exit status 0", proc.stderr.read())
+
+    def test_a_signal_ends_the_wait_for_a_reader_at_once(self) -> None:
+        proc = self.ended_unread()
+        time.sleep(0.2)
+        began = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(20), -signal.SIGTERM)
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_a_signal_after_the_command_ended_stops_what_it_left_running(self) -> None:
+        pid = self.tmp / "pid"
+        proc = self.start("--coalesce", "--grace", "0.5s", "-q", "--", "sh", "-c", f'sleep 60 & echo $! > "{pid}"; echo ready')
+        self.assertEqual(proc.stdout.readline(), "ready\n")
+        time.sleep(0.5)  # the command itself has ended; the sleep holds its output open
+        left = int(pid.read_text())
+        os.kill(left, 0)
+        began = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(20), -signal.SIGTERM)
+        self.assertLess(time.monotonic() - began, 3)
+        self.wait_for(lambda: not _alive(left), timeout=3, what="the process left behind to end")
 
     def test_a_slow_reader_gets_everything(self) -> None:
         proc = self.start("--coalesce", "-q", "--", sys.executable, "-c", self.WRITER, "0")
