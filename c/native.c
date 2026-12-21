@@ -66,6 +66,8 @@ ClackString sb_random_hex(void) {
     return clack_str_from_len(hex, 6);
 }
 
+static volatile sig_atomic_t first_signal, continued, got[NSIG];
+
 /* ---- locks ---- */
 #define LOCK_REOPEN_ATTEMPTS 8
 static bool still_at(int fd, const char *path) {
@@ -112,7 +114,12 @@ int64_t sb_seq_open(ClackString path) {
     int e = errno;
     free(p);
     if (fd < 0) { set_error(e); return -1; }
-    if (flock_retry(fd, LOCK_EX) != 0) { set_error(errno); close(fd); return -1; }
+    /* Held for microseconds, but whoever holds it may be suspended: a stop signal ends the wait. */
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        e = errno;
+        if ((e != EWOULDBLOCK && e != EAGAIN && e != EINTR) || first_signal) { set_error(e); close(fd); return -1; }
+        sb_sleep_ms(5);
+    }
     return fd;
 }
 int64_t sb_seq_read(int64_t fd) {
@@ -123,7 +130,7 @@ int64_t sb_seq_read(int64_t fd) {
     char *s = raw;
     while (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r') s++;
     size_t len = strcspn(s, " \n\t\r");
-    if (len == 0 || len > 18 || strspn(s, "0123456789") != len) return -1;
+    if (len == 0 || len > 18 || strspn(s, "0123456789") != len || s[len + strspn(s + len, " \n\t\r")]) return -1;
     return strtoll(s, NULL, 10);
 }
 bool sb_seq_write_close(int64_t fd, int64_t value) {
@@ -337,7 +344,6 @@ int64_t sb_available_memory(void) {
 static const int FORWARDED[] = { SIGTERM, SIGINT, SIGHUP };
 static const int SURVIVE[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
-static volatile sig_atomic_t first_signal, continued, got[NSIG];
 static int wake[2] = { -1, -1 };
 
 static bool is_ignored(int sig) { struct sigaction a; return sigaction(sig, NULL, &a) == 0 && a.sa_handler == SIG_IGN; }
@@ -387,24 +393,30 @@ static ssize_t sink_some(int fd, const char *p, size_t n) {
     if (w >= 0) return w;
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
 }
-/* A message of our own on stderr, given up when its reader has stopped reading. */
-static void note(const char *text, int n) {
+/* A message of our own on stderr, given up when its reader has taken nothing for half a second. */
+static void note(const char *text, size_t n) {
     struct pollfd out = { 2, POLLOUT, 0 };
-    if (n > 0 && poll(&out, 1, 500) > 0) (void)sink_some(2, text, (size_t)n);
+    while (n > 0 && poll(&out, 1, 500) > 0) {
+        ssize_t w = sink_some(2, text, n);
+        if (w < 0) return;
+        text += w; n -= (size_t)w;
+    }
 }
+void sb_note(ClackString text) { fflush(NULL); note(text.data, text.len); }
 /* Copies path from offset to stdout (1) or stderr (2) until its end, a stop signal, or a reader that takes nothing for a
- * tenth of a second. The new offset, or -1 when there is no file. What a closed reader cannot get counts as copied. */
+ * tenth of a second, and for no longer than that at a time, so the caller can look at its limits. The new offset, or -1 when there is no file. What a closed reader cannot get counts as copied. */
 int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
     char *p = cstr(path), buf[65536];
     int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     free(p);
     if (fd < 0) return -1;
     ssize_t n;
+    double end = sb_mono() + 0.1;
     while (!first_signal && (n = pread(fd, buf, sizeof buf, offset)) > 0) {
         for (ssize_t at = 0; at < n;) {
             struct pollfd out = { (int)sink, POLLOUT, 0 };
             int ready = poll(&out, 1, 100);
-            if (first_signal || ready == 0) { close(fd); return offset; }
+            if (first_signal || ready == 0 || sb_mono() >= end) { close(fd); return offset; }
             if (ready < 0) continue;
             ssize_t w = sink_some((int)sink, buf + at, (size_t)(n - at));
             if (w < 0) w = n - at;
@@ -416,8 +428,27 @@ int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
 }
 
 /* What a shared build's reader has not taken by the time the command ends. The build gives its turn back first, and only
- * then is the rest delivered from the logs, so a paused reader keeps nobody waiting. */
-static struct { int fd; int64_t shown; } rest[2] = { { -1, 0 }, { -1, 0 } };
+ * then is the rest delivered from the logs, so a paused reader keeps nobody waiting. A log holds the first `logged` bytes;
+ * what it could not take, because the disk is full, is kept in `more`. */
+static struct { int fd; int64_t shown, logged; char *more; size_t more_len, more_cap; } rest[2] = { { .fd = -1 }, { .fd = -1 } };
+static void keep_more(int i, const char *p, size_t n) {
+    if (rest[i].more_len + n > rest[i].more_cap) {
+        rest[i].more_cap = 2 * (rest[i].more_len + n);
+        rest[i].more = realloc(rest[i].more, rest[i].more_cap);
+        if (!rest[i].more) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    }
+    memcpy(rest[i].more + rest[i].more_len, p, n);
+    rest[i].more_len += n;
+}
+/* Up to `size` bytes of it, from where the reader is. */
+static ssize_t rest_read(int i, char *buf, size_t size) {
+    int64_t at = rest[i].shown - rest[i].logged;
+    if (at < 0) return pread(rest[i].fd, buf, -at < (int64_t)size ? (size_t)-at : size, rest[i].shown);
+    size_t left = rest[i].more_len - (size_t)at;
+    if (left < size) size = left;
+    if (size) memcpy(buf, rest[i].more + at, size);
+    return (ssize_t)size;
+}
 /* 0 when all of it is delivered, 1 at the deadline (< 0 is none), 2 on a stop signal. */
 int64_t sb_show_rest(double deadline) {
     char buf[65536];
@@ -427,7 +458,7 @@ int64_t sb_show_rest(double deadline) {
         struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
         for (int i = 0; i < 2; i++) if (rest[i].fd >= 0) {
             char one;
-            have[i] = pread(rest[i].fd, &one, 1, rest[i].shown);
+            have[i] = rest_read(i, &one, 1);
             if (have[i] > 0) fds[i + 1] = (struct pollfd){ i + 1, POLLOUT, 0 };
         }
         if (have[0] <= 0 && have[1] <= 0) break;
@@ -437,7 +468,7 @@ int64_t sb_show_rest(double deadline) {
         if (poll(fds, 3, left > 3600 ? 3600000 : (int)(left * 1000) + 1) <= 0) continue;
         if (fds[0].revents) drain_wake();
         for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
-            ssize_t n = pread(rest[i].fd, buf, sizeof buf, rest[i].shown), w = n > 0 ? sink_some(i + 1, buf, (size_t)n) : -1;
+            ssize_t n = rest_read(i, buf, sizeof buf), w = n > 0 ? sink_some(i + 1, buf, (size_t)n) : -1;
             if (w < 0) { close(rest[i].fd); rest[i].fd = -1; }  /* the reader is gone */
             else rest[i].shown += w;
         }
@@ -577,6 +608,25 @@ static void close_inherited(int keep) {
     for (int fd = 3; fd < max; fd++) if (fd != keep) close(fd);
 }
 
+/* execvp, but a file that is not a program is an error and not a shell script, as in 0.x. errno says why it returned. */
+static void execute(char **argv) {
+    const char *name = argv[0], *path = getenv("PATH");
+    if (strchr(name, '/')) { execv(name, argv); return; }
+    int first = 0;
+    if (!path) path = "/bin:/usr/bin";
+    for (const char *at = path; *name;) {
+        size_t n = strcspn(at, ":");
+        char file[PATH_MAX];
+        if (snprintf(file, sizeof file, "%.*s%s%s", (int)n, at, n ? "/" : "", name) < (int)sizeof file) {
+            execv(file, argv);
+            if (errno != ENOENT && errno != ENOTDIR && !first) first = errno;
+        }
+        if (!at[n]) break;
+        at += n + 1;
+    }
+    errno = first ? first : ENOENT;
+}
+
 static void guard_main(int watch, double grace, char **argv, const sigset_t *mask) {
     close_inherited(watch);
     wake[0] = wake[1] = -1;
@@ -598,7 +648,7 @@ static void guard_main(int watch, double grace, char **argv, const sigset_t *mas
         handle(SIGPIPE, SIG_DFL);
         handle(SIGXFSZ, SIG_DFL);
         close(watch);
-        execvp(argv[0], argv);
+        execute(argv);
         if (errno == ENOENT) { dprintf(2, "smart-build: command not found: %s\n", argv[0]); _exit(127); }
         dprintf(2, "smart-build: cannot run %s: %s\n", argv[0], strerror(errno));
         _exit(126);
@@ -634,11 +684,12 @@ void sb_arg(ClackString s) {
 }
 void sb_setenv(ClackString name, ClackString value, bool overwrite) { char *n = cstr(name), *v = cstr(value); setenv(n, v, overwrite); free(n); free(v); }
 
-static struct { int64_t exit_code, signal, child_signal; bool timed_out; double duration; } outcome;
+static struct { int64_t exit_code, signal, child_signal; bool timed_out, log_failed; double duration; } outcome;
 int64_t sb_out_exit(void) { return outcome.exit_code; }
 int64_t sb_out_signal(void) { return outcome.signal; }
 int64_t sb_out_child_signal(void) { return outcome.child_signal; }
 bool sb_out_timed_out(void) { return outcome.timed_out; }
+bool sb_out_log_failed(void) { return outcome.log_failed; }
 double sb_out_duration(void) { return outcome.duration; }
 
 static bool group_alive(pid_t g) { return killpg(g, 0) == 0 || errno != ESRCH; }
@@ -715,7 +766,7 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
      * each stream is read again only once what it gave before has been passed on. When the command has ended, the pipes are
      * emptied into the logs whether or not the reader keeps up; sb_show_rest() delivers what is behind. */
     static char pending[2][65536]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
-    bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true }, late[2] = { false, false };
+    bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true }, late[2] = { false, false }, log_ok[2] = { logged, logged };
     double kill_at = 0, drain_until = 0;
     int status = 0;
     for (;;) {
@@ -730,19 +781,20 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
                 outcome.timed_out = true; stopping = true; kill_at = now + grace;
                 begin_stop(group, SIGTERM);
                 char said[96];
-                note(said, snprintf(said, sizeof said, "smart-build: timed out after %gs; stopping the command\n", timeout));
+                note(said, (size_t)snprintf(said, sizeof said, "smart-build: timed out after %gs; stopping the command\n", timeout));
             }
             if (stopping && !killed && now >= kill_at) { killed = true; if (group_alive(group)) killpg(group, SIGKILL); }
             if (continued) { continued = 0; if (tty >= 0 && foreground_is(tty, getpgrp())) set_foreground(tty, group); }
             pid_t done = waitpid(group, &status, WUNTRACED | WNOHANG);
             if (done < 0 && errno == ECHILD) {
-                fputs("smart-build: lost track of the command (already reaped); its exit status is unknown\n", stderr);
+                static const char said[] = "smart-build: lost track of the command (already reaped); its exit status is unknown\n";
+                note(said, sizeof said - 1);
                 status = 1 << 8; exited = true;
             } else if (done == group && WIFSTOPPED(status)) {
                 if (tty < 0) {
-                    if (WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU)
-                        fputs("smart-build: the command stopped because it wants the terminal, which it does not own here "
-                              "(output piped or run in the background); Ctrl-C to stop it\n", stderr);
+                    static const char said[] = "smart-build: the command stopped because it wants the terminal, which it does not own here "
+                                               "(output piped or run in the background); Ctrl-C to stop it\n";
+                    if (WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU) note(said, sizeof said - 1);
                 } else {  /* Ctrl-Z: stop our whole job, as a shell expects, and resume together */
                     if (foreground_is(tty, group)) set_foreground(tty, getpgrp());
                     killpg(getpgrp(), SIGTSTP);
@@ -752,13 +804,26 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
                 continue;
             } else if (done == group) exited = true;
             if (exited) {
-                drain_until = sb_mono() + (stopping ? 1 : 5);
-                for (int i = 0; i < 2; i++) if (left[i]) { late[i] = true; left[i] = 0; }
+                /* Something the command left behind may still write here. It gets as long as in 0.x, within the time limit. */
+                drain_until = sb_mono() + (stopping ? 1 : 10);
+                if (timeout >= 0 && started + timeout < drain_until) drain_until = started + timeout;
+                for (int i = 0; i < 2; i++) if (left[i]) {
+                    late[i] = true;
+                    if (!log_ok[i]) { rest[i].logged = rest[i].shown; keep_more(i, pending[i] + from[i], left[i]); }
+                    left[i] = 0;
+                }
             }
         }
-        /* The output ends when the pipes close, or five seconds after the command (one after a stop): something left behind
-         * may hold them open for good. */
-        if (exited && ((!open_out[0] && !open_out[1]) || sb_mono() >= drain_until)) break;
+        /* The output ends when the pipes close or at that limit, but never before what is already in them has been read. */
+        if (exited && !open_out[0] && !open_out[1]) break;
+        if (exited && sb_mono() >= drain_until) {
+            struct pollfd in[2] = { { open_out[0] ? pipes[0][0] : -1, POLLIN, 0 }, { open_out[1] ? pipes[1][0] : -1, POLLIN, 0 } };
+            if (sb_mono() >= drain_until + 1 || poll(in, 2, 0) <= 0) {
+                static const char said[] = "smart-build: not waiting for output of what the command left running\n";
+                if (!stopping) note(said, sizeof said - 1);
+                break;
+            }
+        }
         double wait = exited ? drain_until - sb_mono() : -1;
         if (exited && wait < 0) wait = 0;
         if (!exited && timeout >= 0 && !stopping) wait = started + timeout - now;
@@ -780,14 +845,27 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
             ssize_t n = read(pipes[i][0], pending[i], sizeof pending[i]);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { open_out[i] = false; continue; }
-            (void)write_all(logs[i], pending[i], (size_t)n);
-            if (!sink_ok[i] || late[i]) continue;
+            if (log_ok[i] && write_all(logs[i], pending[i], (size_t)n)) rest[i].logged += n;
+            else if (log_ok[i]) {  /* from here on only our own reader gets this stream; whoever shares the build runs it again */
+                log_ok[i] = false;
+                if (!outcome.log_failed) {
+                    char said[256];
+                    note(said, (size_t)snprintf(said, sizeof said, "smart-build: cannot write the shared output (%s); identical builds that wait for it will run themselves\n", strerror(errno)));
+                }
+                outcome.log_failed = true;
+            }
+            if (!sink_ok[i]) continue;
+            if (late[i]) { if (!log_ok[i]) keep_more(i, pending[i], (size_t)n); continue; }
             from[i] = 0; left[i] = (size_t)n;
             for (struct pollfd out = { i + 1, POLLOUT, 0 }; exited && left[i] && poll(&out, 1, 0) > 0;) {
                 ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
                 if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
             }
-            if (exited && left[i]) { late[i] = true; left[i] = 0; }
+            if (exited && left[i]) {
+                late[i] = true;
+                if (!log_ok[i]) { rest[i].logged = rest[i].shown; keep_more(i, pending[i] + from[i], left[i]); }
+                left[i] = 0;
+            }
         }
     }
     if (tty >= 0) {

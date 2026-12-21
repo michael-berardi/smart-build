@@ -4,7 +4,8 @@
 
 Smart Build is now one native program written in [Clack](https://github.com/michael-berardi/clack). Python is no
 longer needed. Commands, options, exit statuses, output, the state folder and the queue protocol are unchanged, so
-0.x and 1.0 copies on one machine take turns in the same queue.
+0.x and 1.0 copies on one machine take turns in the same queue. (One exception, which 0.x copies on different Python
+versions have among themselves: a project folder named with a letter that is newer than that Python's Unicode tables.)
 
 ### Changed
 - The installer downloads a signed macOS program (Apple silicon and Intel, macOS 13+) or a static Linux program
@@ -12,14 +13,22 @@ longer needed. Commands, options, exit statuses, output, the state folder and th
   anything, and upgrades 0.x installs in place. `smart-build update` in 0.x installs from install.sh does the same.
 - `smart-build update --rollback` right after the upgrade goes back to the 0.x copy.
 - The update check runs `curl`.
+- With `--coalesce`, `--timeout` also ends the wait for a reader that does not take the output, and for output of
+  something the command left running.
 
 ### Fixed
-- The command line kept in tickets and the event log masks every URL password, not only the first in an argument, and
-  a secret option that directly follows another one (`--auth --password=...`).
+- The command line kept in tickets and the event log masks every URL password, not only the first in an argument, also
+  one without a user name or with an `@` in it, and a secret option that directly follows another one
+  (`--auth --password=...`).
 - `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
   signals at once, and a reader that is only slow receives all output. The turn is given back as soon as the command
   has ended, so a paused reader keeps no other build waiting.
+- Shared output that cannot be written, because the disk is full, is reported, still reaches the build's own caller
+  complete, and is never passed off as the whole result to the others. Shared output still in use is no longer removed
+  after an hour without a change.
+- A damaged sequence counter lets no new build pass one that waits.
 - With standard input, output or error closed by the caller, their numbers no longer go to lock files.
+- Two installs of the same folder at once wait for each other.
 - A failed or interrupted install or upgrade puts the earlier version back and leaves no files behind. `smart-build
   update` passes a stop signal on to the installer and waits for that.
 

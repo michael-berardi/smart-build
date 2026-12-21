@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -75,16 +76,20 @@ class Interrupted(unittest.TestCase):
         (release / "SHA256SUMS").write_text(f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n")
         self.base = release.as_uri()
 
-    def install(self, before: str, script: list[str], name: str) -> tuple[Machine, subprocess.CompletedProcess]:
+    def install(self, before: str, script: list[str], name: str, prepare=lambda machine: None, shell: str = "sh", tail: str = "", tools: str = "") -> tuple[Machine, subprocess.CompletedProcess]:
         folder = self.tmp / name
         folder.mkdir()
         machine = Machine(folder, before)
+        prepare(machine)
         path = folder / "install.sh"
         path.write_text("".join(script))
         env = {**os.environ, "HOME": str(folder), "SMART_BUILD_HOME": str(machine.home), "SMART_BUILD_BIN_DIR": str(machine.bin),
                "SMART_BUILD_RELEASE_BASE": self.base, "TMPDIR": str(machine.scratch)}
         env.pop("SMART_BUILD_VERSION", None)
-        return machine, subprocess.run(["sh", str(path)], env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        if tools:
+            env["PATH"] = f"{tools}:{env['PATH']}"
+        command = ["bash", "-c", f'{shell} "$0" {tail}; exit ${{PIPESTATUS[0]}}', str(path)] if tail else [shell, str(path)]
+        return machine, subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
 
     def points(self) -> list[int]:
         """The lines of main() from the first download on before which a command can stand."""
@@ -120,3 +125,85 @@ class Interrupted(unittest.TestCase):
         with ThreadPoolExecutor(8) as pool:
             wrong = [w for w in pool.map(stopped, jobs) if w]
         self.assertFalse(wrong, f"{len(wrong)} of {len(jobs)}:\n" + "\n".join(wrong[:20]))
+
+    def test_a_reader_that_leaves_early_changes_nothing(self) -> None:
+        for shell in filter(shutil.which, ("sh", "dash", "bash")):
+            machine, done = self.install("0.x", SCRIPT, f"early-{shell}", shell=shell, tail="| head -n 1")
+            self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (0, self.new, []), done.stderr)
+            self.assertEqual(machine.version(machine.home / "venv.previous" / "bin" / "smart-build"), "0.4.0")
+            switched = next(i for i, line in enumerate(SCRIPT) if line.startswith("  # A 0.x install is a Python venv."))
+            machine, done = self.install("0.x", [*SCRIPT[:switched], "  die 'stopped here'\n", *SCRIPT[switched:]], f"early-fail-{shell}", shell=shell, tail="2>&1 | head -n 1")
+            self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (1, "0.4.0", []))
+
+    def test_two_at_once_leave_one_working_install(self) -> None:
+        pause = next(i for i, line in enumerate(SCRIPT) if line.startswith("  # A 0.x install is a Python venv."))
+        for n, before in enumerate(("none", "0.x", "1.x")):
+            folder = self.tmp / f"two-{n}"
+            folder.mkdir()
+            machine = Machine(folder, before)
+            env = {**os.environ, "HOME": str(folder), "SMART_BUILD_HOME": str(machine.home), "SMART_BUILD_BIN_DIR": str(machine.bin), "SMART_BUILD_RELEASE_BASE": self.base, "TMPDIR": str(machine.scratch)}
+            (folder / "first.sh").write_text("".join([*SCRIPT[:pause], f': > "{folder}/ready"; sleep 2; kill -TERM $$\n', *SCRIPT[pause:]]))
+            first = subprocess.Popen(["sh", str(folder / "first.sh")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not (folder / "ready").exists():
+                time.sleep(0.02)
+            second = subprocess.run(["sh", str(ROOT / "scripts" / "install.sh")], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((first.wait(30), second.returncode), (143, 0), second.stderr)
+            self.assertEqual((machine.version(machine.launcher), machine.version(machine.program), machine.debris()), (self.new, self.new, []), before)
+
+    def test_a_lock_left_by_a_killed_install_is_taken_over(self) -> None:
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        machine, done = self.install("1.x", SCRIPT, "left", prepare=lambda m: (m.home / ".installing").symlink_to(str(gone.pid)))
+        self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (0, self.new, []), done.stderr)
+
+    def test_a_folder_where_the_program_goes_is_refused(self) -> None:
+        machine, done = self.install("0.x", SCRIPT, "folder", prepare=lambda m: (m.home / "bin" / "smart-build").mkdir(parents=True))
+        self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris(), list(machine.program.iterdir())), (1, "0.4.0", [], []))
+        self.assertIn("is a folder", done.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
+    def test_an_older_copy_that_cannot_be_removed(self) -> None:
+        def prepare(machine: Machine) -> None:
+            locked = machine.home / "venv.previous"
+            fake(locked / "bin" / "smart-build", "0.3.0")
+            locked.chmod(0o500)
+        for shell in filter(shutil.which, ("sh", "dash")):
+            machine, done = self.install("0.x", SCRIPT, f"locked-{shell}", prepare=prepare, shell=shell)
+            self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (0, self.new, []), done.stderr)
+            self.assertEqual(machine.version(machine.home / "venv.previous" / "bin" / "smart-build"), "0.4.0")
+
+    def test_an_earlier_version_that_cannot_be_kept_undoes_the_install(self) -> None:
+        tools = self.tmp / "tools"
+        fake(tools / "mv", "")
+        (tools / "mv").write_text('#!/bin/sh\nfor last; do :; done\ncase "$last" in *.previous) echo "mv: denied" >&2; exit 1 ;; esac\nexec /bin/mv "$@"\n')
+        for shell in filter(shutil.which, ("sh", "dash")):
+            for before in ("0.x", "1.x"):
+                machine, done = self.install(before, SCRIPT, f"kept-{shell}-{before}", shell=shell, tools=str(tools))
+                self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (1, machine.before, []), done.stderr)
+                self.assertIn("cannot keep the earlier version", done.stderr)
+
+    def test_a_command_of_a_package_manager_is_named(self) -> None:
+        def prepare(machine: Machine) -> None:
+            fake(self.tmp / "uv" / "smart-build", "0.4.0")
+            machine.launcher.symlink_to(self.tmp / "uv" / "smart-build")
+        machine, done = self.install("none", SCRIPT, "uv", prepare=prepare)
+        self.assertEqual((done.returncode, machine.version(machine.launcher), machine.version(machine.program)), (0, "0.4.0", self.new), done.stderr)
+        self.assertIn("run this again", done.stdout)
+
+    def test_a_linked_bin_folder_can_still_update_and_roll_back(self) -> None:
+        for before in ("0.x", "1.x"):
+            def prepare(machine: Machine) -> None:
+                elsewhere = machine.home.parent / "elsewhere"
+                if (machine.home / "bin").exists():
+                    (machine.home / "bin").rename(elsewhere)
+                else:
+                    elsewhere.mkdir()
+                (machine.home / "bin").symlink_to(elsewhere)
+                if before == "0.x":  # rollback asks the kept Python copy for its version
+                    fake(machine.home / "venv" / "bin" / "python3", "0.4.0")
+            machine, done = self.install(before, SCRIPT, f"linked-{before}", prepare=prepare)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            shutil.copy(BINARY, machine.program)
+            env = {**os.environ, "HOME": str(machine.home.parent), "XDG_CACHE_HOME": str(machine.home.parent / "cache"), "SMART_BUILD_HOME": str(machine.home), "SMART_BUILD_NO_UPDATE_CHECK": "1"}
+            back = subprocess.run([str(machine.program), "update", "--rollback"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual((back.returncode, machine.version(machine.launcher)), (0, machine.before), back.stderr)

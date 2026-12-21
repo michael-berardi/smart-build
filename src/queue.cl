@@ -9,7 +9,7 @@ pub struct Lease {
     cache: Vec<Ticket>, seen: i64, read_at: i64, scanned: f64, memory_at: f64, memory: i64,
 }
 
-pub fn say(quiet: bool, message: String) { if !quiet { std::io::eprintln(format!("smart-build: {}", message)); } }
+pub fn say(quiet: bool, message: String) { if !quiet { os::note(format!("smart-build: {}", message)); } }
 
 // ---------------------------------------------------------------- state directory
 
@@ -114,7 +114,7 @@ pub fn event(state: String, name: String, fields: String) {
     }
     let tail = if fields == "" { "" } else { format!(", {}", fields) };
     let line = format!("{{\"time\": {}, \"event\": {}, \"pid\": {}{}}}\n", os::fixed(os::now(), 3), os::quote(name), os::pid(), tail);
-    if !os::append_private(path.clone(), line) { std::io::eprintln(format!("smart-build: event log not written ({}): {}", path, os::last_error())); }
+    if !os::append_private(path.clone(), line) { os::note(format!("smart-build: event log not written ({}): {}", path, os::last_error())); }
 }
 
 pub fn run_path(state: String, id: String, kind: String) -> String { format!("{}/runs/{}.{}", state, id, kind) }
@@ -132,16 +132,29 @@ pub fn run_result(state: String, id: String) -> i64 {
     -1
 }
 
+/// Shared output is removed an hour after its last change, unless its build still runs or somebody still reads it.
 pub fn prune_runs(state: String) {
     let listed = std::fs::read_dir(format!("{}/runs", state));
     if listed.is_err() { return; }
     let names = listed.unwrap();
     let cutoff = os::now_ns() - 3600000000000;
+    let mut used: Vec<String> = Vec::new();
+    let mut asked = false;
     let mut i: usize = 0;
     while i < names.len() {
-        let path = format!("{}/runs/{}", state, std::path::file_name(names[i].clone()));
+        let name = std::path::file_name(names[i].clone());
+        let path = format!("{}/runs/{}", state, name);
         let at = os::mtime_ns(path.clone());
-        if at >= 0 && at < cutoff { os::unlink(path); }
+        if at >= 0 && at < cutoff {
+            if !asked {
+                asked = true;
+                let alive = tickets::live(state.clone());
+                let mut k: usize = 0;
+                while k < alive.len() { used.push(alive[k].id.clone()); used.push(alive[k].leader.clone()); k = k + 1; }
+            }
+            let dot = name.find(".");
+            if dot < 0 || !holds(used.clone(), name.slice(0, dot as usize)) { os::unlink(path); }
+        }
         i = i + 1;
     }
 }

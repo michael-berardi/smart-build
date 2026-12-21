@@ -7,7 +7,7 @@ mod cli;
 mod report;
 mod updates;
 
-fn complain(why: String) { std::io::eprintln(format!("smart-build: {}", why)); }
+fn complain(why: String) { os::note(format!("smart-build: {}", why)); }
 
 /// Build tools have their own telemetry: off unless the caller chose otherwise. Smart Build never calls home.
 fn quiet_telemetry() {
@@ -52,6 +52,7 @@ fn share_result(l: &mut Lease, first: String, timeout: f64) -> i64 {
         let result = queue::run_result(l.state.clone(), leader.clone());
         let out_path = queue::run_path(l.state.clone(), leader.clone(), "out");
         let err_path = queue::run_path(l.state.clone(), leader.clone(), "err");
+        let before = out + err;
         if result >= 0 || std::fs::exists(out_path.clone()) {
             if started < 0.0 { started = os::mono(); }
             let a = os::replay(out_path, out, 1); if a >= 0 { out = a; }
@@ -88,7 +89,7 @@ fn share_result(l: &mut Lease, first: String, timeout: f64) -> i64 {
             complain(format!("timed out after {}s waiting for the shared build", os::general(timeout)));
             return 124;
         }
-        os::sleep_ms(100);
+        if out + err == before { os::sleep_ms(100); }
     }
     -1
 }
@@ -148,6 +149,7 @@ fn build(o: &Options) -> i32 {
     let mut l = Lease { state: state.clone(), keys: keys, slots: slots, weight: weight, floor: floor, quiet: o.quiet, max_wait: o.max_wait, deadline: deadline, waited: 0.0,
         ticket: ticket, ticket_fd: -1, project_fds: Vec::new(), slot_fds: Vec::new(), cache: Vec::new(), seen: -1, read_at: 0, scanned: 0.0, memory_at: -1.0, memory: -1 };
     let mut why = queue::open_ticket(&mut l, o.command.clone(), o.coalesce);
+    if os::interrupted() != 0 { return abandoned(&mut l); }
     if why != "" { complain(why); return 2; }
     let id = l.ticket.id.clone();
     let label = os::quote(l.keys.label.clone());
@@ -189,8 +191,9 @@ fn build(o: &Options) -> i32 {
     let _ran = os::run(l.keys.cwd.clone(), o.timeout, o.grace, out_log, err_log);
     let code = os::out_exit();
     let signal = if os::out_signal() != 0 { format!("{}", os::out_signal()) } else { "null" };
-    if sharing && signal == "null" && !os::out_timed_out() {
-        // A build its own caller interrupted or timed out says nothing about the build; followers run it again.
+    if sharing && signal == "null" && !os::out_timed_out() && !os::out_log_failed() {
+        // A build its own caller interrupted or timed out says nothing about the build, and one whose output could not be
+        // kept has nothing to share; followers run it again.
         let _wrote = os::write_private(queue::run_path(state.clone(), id.clone(), "result"), format!("{{\"exit\": {}, \"time\": {}}}", code, os::fixed(os::now(), 3)));
     }
     queue::event(state, "finished", format!("\"ticket\": {}, \"project\": {}, \"exit\": {}, \"duration\": {}, \"waited\": {}, \"timed_out\": {}, \"signal\": {}",
@@ -214,15 +217,17 @@ fn report_command(kind: String, rest: Vec<String>) -> i32 {
     let mut i: usize = 0;
     while i < rest.len() {
         let mut value = String::new();
-        let is_since = kind == "stats" && (rest[i] == "--since" || rest[i].starts_with("--since="));
-        if rest[i] == "--json" { as_json = true; }
-        else if rest[i] == "-h" || rest[i] == "--help" { print!("{}", cli::command_help(kind)); return 0; }
-        else if is_since {
-            if rest[i] == "--since" {
+        let eq = rest[i].find("=");
+        let name = cli::report_option(kind.clone(), if eq >= 0 { rest[i].slice(0, eq as usize) } else { rest[i].clone() });
+        if name != "" && name != "--since" && eq >= 0 { complain(format!("{}: argument {}: ignored explicit argument", kind, name)); return 2; }
+        if name == "--json" { as_json = true; }
+        else if name == "--help" { print!("{}", cli::command_help(kind)); return 0; }
+        else if name == "--since" {
+            if eq < 0 {
                 i = i + 1;
                 if i >= rest.len() { complain(format!("{}: argument --since: expected one argument", kind)); return 2; }
                 value = rest[i].clone();
-            } else { value = rest[i].slice(8, rest[i].len()); }
+            } else { value = rest[i].slice((eq as usize) + 1, rest[i].len()); }
             since = cli::duration(value.clone());
             if since < 0.0 { complain(format!("{}: argument --since: {}", kind, cli::not_duration(value))); return 2; }
         }
@@ -279,8 +284,8 @@ fn test_ticket_round_trip_and_redaction() {
     let t: Ticket = tickets::decode(raw).unwrap();
     assert_eq!(tickets::encode(&t), raw);
     let mut c: Vec<String> = Vec::new();
-    c.push("deploy"); c.push("--api-token"); c.push("abc"); c.push("GITHUB_TOKEN=xyz"); c.push("https://me:pw@host/x"); c.push("--fast");
-    assert_eq!(tickets::redact(c).join(" "), "deploy --api-token *** GITHUB_TOKEN=*** https://me:***@host/x --fast");
+    c.push("deploy"); c.push("--api-token"); c.push("abc"); c.push("GITHUB_TOKEN=xyz"); c.push("https://me:pw@host/x"); c.push("--fast"); c.push("http://:p@ss@host");
+    assert_eq!(tickets::redact(c).join(" "), "deploy --api-token *** GITHUB_TOKEN=*** https://me:***@host/x --fast http://:***@host");
 }
 
 #[test]

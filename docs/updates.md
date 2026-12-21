@@ -65,8 +65,8 @@ version keeps working, `update --auto status` shows why, and the notice appears 
   `SMART_BUILD_HOME`, set it when you run `update`.
 - **0.x installed by install.sh** (a Python venv): its `update` moves to 1.x the same way. The venv is kept as
   `venv.previous` until the first build, and a link in its place keeps launchers written for 0.x working.
-- **0.x installed by uv or pipx**: `update` cannot build 1.x, says so and changes nothing. Run install.sh, then
-  uninstall the old copy with the package manager.
+- **0.x installed by uv or pipx**: `update` cannot build 1.x, says so and changes nothing. Uninstall the old copy
+  with the package manager, then run install.sh.
 - **Anything else** (a program you built yourself): `update` replaces nothing and tells you how to update.
 
 Downloads go to a temporary folder that is deleted whether the install succeeds or fails.

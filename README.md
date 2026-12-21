@@ -35,8 +35,8 @@ error; it does not install a native Windows build:
 irm https://github.com/michael-berardi/smart-build/releases/latest/download/install.ps1 | iex
 ```
 
-Versions 0.x could also be installed with uv or pipx. 1.0 is not a Python package: run the installer above, then
-`uv tool uninstall smart-build` or `pipx uninstall smart-build`.
+Versions 0.x could also be installed with uv or pipx. 1.0 is not a Python package: run `uv tool uninstall smart-build`
+or `pipx uninstall smart-build` first, then the installer above.
 
 ### From source
 
@@ -123,8 +123,9 @@ others run it themselves. Followers keep their own `--max-wait` and `--timeout`,
 separately.
 
 With `--coalesce`, every build's output goes through a pipe and its stdin is closed, even when nobody joins it,
-because a later caller may still join. Programs that color only on a terminal print plain text, and the build cannot
-prompt. Leave it off for interactive work.
+because a later caller may still join. (A call nested inside another build is never shared and keeps both.) Programs that color only on a terminal print plain text, and the build cannot
+prompt. Leave it off for interactive work. If the command leaves something running that still writes to its output,
+that output is waited for, but for no longer than ten seconds or the `--timeout`.
 
 ## Agents and embedding
 

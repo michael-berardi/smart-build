@@ -64,7 +64,8 @@ pub fn size(raw: String) -> i64 {
 }
 /// A whole number of 1 or more, or -1.
 pub fn positive(raw: String) -> i64 {
-    let t = raw.trim();
+    let given = raw.trim();
+    let t = if given.starts_with("+") { given.slice(1, given.len()) } else { given };
     if t.len() > 15 || !std::regex::is_match("^[0-9]+$", t.clone()) { return -1; }
     let n: i64 = t.parse_i64().unwrap_or(-1);
     if n < 1 { return -1; }
@@ -100,12 +101,21 @@ pub struct Options {
 
 /// The full option name for an exact name or an unambiguous prefix, "" for an unknown one, "?" for an ambiguous one.
 fn long_option(name: String) -> String {
-    let known = ["--help", "--version", "--project", "--cwd", "--slots", "--weight", "--jobs", "--memory-floor", "--coalesce", "--timeout", "--max-wait", "--no-wait", "--grace", "--dry-run", "--quiet"];
+    among(name, "--help --version --project --cwd --slots --weight --jobs --memory-floor --coalesce --timeout --max-wait --no-wait --grace --dry-run --quiet")
+}
+/// The same for `status` and `stats`.
+pub fn report_option(kind: String, typed: String) -> String {
+    if typed == "-h" { return "--help"; }
+    if !typed.starts_with("--") || typed == "--" { return ""; }
+    if kind == "stats" { among(typed, "--help --json --since") } else { among(typed, "--help --json") }
+}
+fn among(name: String, options: String) -> String {
+    let known = options.split(" ");
     let mut found = "";
     let mut i: usize = 0;
     while i < known.len() {
         if known[i] == name { return name; }
-        if known[i].starts_with(name.clone()) { if found != "" { found = "?"; } else { found = known[i]; } }
+        if known[i].starts_with(name.clone()) { if found != "" { found = "?"; } else { found = known[i].clone(); } }
         i = i + 1;
     }
     found
@@ -114,13 +124,14 @@ fn long_option(name: String) -> String {
 pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
     let mut o = Options { project: "", cwd: "", slots: 0, weight: 1, jobs: "off", floor: -1, coalesce: os::env("SMART_BUILD_COALESCE") == "1",
         timeout: -1.0, max_wait: -1.0, grace: 10.0, dry_run: false, quiet: false, show_help: false, show_version: false, command: Vec::new() };
+    let mut no_wait = false;  // wins over --max-wait, wherever it stands
     let mut i: usize = 0;
     while i < argv.len() {
         let word = argv[i].clone();
         if word == "--" || !word.starts_with("-") || word == "-" {
             if word == "--" { i = i + 1; }
             while i < argv.len() { o.command.push(argv[i].clone()); i = i + 1; }
-            return Ok(o);
+            break;
         }
         i = i + 1;
         if word.len() > 2 && std::regex::is_match("^-[qh]+$", word.clone()) {  // -qh is -q -h
@@ -139,14 +150,15 @@ pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
         let flag = name == "--coalesce" || name == "--no-wait" || name == "--dry-run" || name == "--quiet";
         if flag && eq >= 0 { return Err(format!("argument {}: ignored explicit argument", name)); }
         if name == "--coalesce" { o.coalesce = true; }
-        else if name == "--no-wait" { o.max_wait = 0.0; }
+        else if name == "--no-wait" { no_wait = true; }
         else if name == "--dry-run" { o.dry_run = true; }
         else if name == "--quiet" { o.quiet = true; }
         else {
             let mut value = String::new();
             if eq >= 0 { value = word.slice((eq as usize) + 1, word.len()); }
             else {
-                if i >= argv.len() || (argv[i].starts_with("-") && argv[i].len() > 1) { return Err(format!("argument {}: expected one argument", name)); }
+                // A negative number is a value, anything else with a "-" the next option.
+                if i >= argv.len() || (argv[i].starts_with("-") && argv[i].len() > 1 && !std::regex::is_match("^-([0-9]+|[0-9]*\\.[0-9]+)$", argv[i].clone())) { return Err(format!("argument {}: expected one argument", name)); }
                 value = argv[i].clone();
                 i = i + 1;
             }
@@ -172,6 +184,7 @@ pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
             }
         }
     }
+    if no_wait { o.max_wait = 0.0; }
     Ok(o)
 }
 pub fn not_positive(v: String) -> String {

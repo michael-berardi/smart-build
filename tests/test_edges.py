@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -144,6 +145,87 @@ class Output(Harness):
         self.assertEqual(len(follower.communicate(timeout=60)[0]), 500000)
         self.assertEqual((blocker.wait(60), leader.returncode, follower.returncode), (0, 0, 0))
 
+    def full_pipe(self) -> tuple[int, int]:
+        """The two ends of a pipe that takes no more, in blocking mode: a reader that has stopped."""
+        reads, writes = os.pipe()
+        os.set_blocking(writes, False)
+        try:
+            while True:
+                os.write(writes, b"x" * 4096)
+        except BlockingIOError:
+            os.set_blocking(writes, True)
+        self.addCleanup(lambda: [os.close(fd) for fd in (reads, writes)])
+        return reads, writes
+
+    def test_own_messages_wait_for_nobody(self) -> None:
+        _, err = self.full_pipe()
+        began = time.monotonic()
+        proc = subprocess.Popen([*COMMAND, "-q", "--coalesce", "--timeout", "0.25", "--", "sh", "-c", "echo END >&2; exit 23"], cwd=self.work, env=self.env(), stdout=subprocess.DEVNULL, stderr=err)
+        self.procs.append(proc)
+        self.assertEqual(proc.wait(20), 124)
+        self.assertLess(time.monotonic() - began, 10)
+
+    def shared_pair(self, script: str, *follower: str, first: tuple[str, ...] = ()) -> tuple[subprocess.Popen, subprocess.Popen]:
+        """A build and one that shares it, both started as soon as the blocker before them ends."""
+        shared = self.project("shared")
+        _, release = self.gate()
+        self.start("--slots", "1", "-q", "--", "sh", "-c", f'while [ ! -e "{release}" ]; do sleep 0.05; done', cwd=self.project("blocker"))
+        self.wait_for(lambda: [t for t in self.tickets() if t.state == queue.STATE_RUNNING], what="the blocker")
+        args = ("--coalesce", "-q", "--slots", "1")
+        leader = self.start(*args, *first, "--", "sh", "-c", script, cwd=shared)
+        self.wait_for(lambda: len(self.tickets()) == 2, what="the leader")
+        second = self.start(*args, *follower, "--", "sh", "-c", script, cwd=shared)
+        self.wait_for(lambda: [t for t in self.tickets() if t.state == queue.STATE_FOLLOWING], what="the follower")
+        release.touch()
+        return leader, second
+
+    def test_a_follower_that_keeps_reading_still_has_a_time_limit(self) -> None:
+        leader, follower = self.shared_pair("head -c 4000000 /dev/zero; exit 23", "--timeout", "0.3")
+        reading = threading.Thread(target=leader.communicate)
+        reading.start()
+        while follower.stdout.buffer.raw.read(4096):  # some 0.8 MB/s: five seconds for all of it
+            time.sleep(0.005)
+        reading.join()
+        self.assertEqual((leader.returncode, follower.wait(20)), (23, 124))
+
+    def test_a_time_limit_ends_the_wait_for_what_the_command_left_running(self) -> None:
+        began = time.monotonic()
+        proc = self.start("-q", "--coalesce", "--timeout", "1", "--", "sh", "-c", "sleep 8 & echo out; exit 23")
+        self.assertEqual((proc.stdout.readline(), proc.wait(20)), ("out\n", 23))
+        self.assertLess(time.monotonic() - began, 6)
+        self.assertIn("not waiting for output of what the command left running", proc.stderr.read())
+
+    def test_late_output_of_what_the_command_left_running_reaches_both(self) -> None:
+        both = self.shared_pair("(sleep 6; echo end >&2) & echo started; exit 23")
+        self.assertEqual([(p.communicate(timeout=60), p.returncode) for p in both], [(("started\n", "end\n"), 23)] * 2)
+
+    def test_nothing_is_lost_when_the_shared_output_cannot_be_written(self) -> None:
+        script = "import os; os.write(1, b'A' * 49152); os.write(1, b'B' * 32768)"
+        limited = [sys.executable, "-c", "import os,resource,signal,sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (24576, 24576)); os.execv(sys.argv[1], sys.argv[1:])"]
+        for pause in (0, 1):
+            proc = subprocess.Popen([*limited, *COMMAND, "-q", "--coalesce", "--", sys.executable, "-c", script], cwd=self.work, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.procs.append(proc)
+            time.sleep(pause)
+            out, err = proc.communicate(timeout=30)
+            self.assertEqual((proc.returncode, out), (0, "A" * 49152 + "B" * 32768))
+            self.assertIn("cannot write the shared output", err)
+            self.assertEqual(list((self.state / "runs").glob("*.result")), [])
+
+    def test_shared_output_in_use_is_never_removed(self) -> None:
+        count = self.tmp / "count"
+        leader, follower = self.shared_pair(f'echo x >> "{count}"; echo begin; sleep 2; echo finish; echo error >&2; exit 23')
+        self.assertEqual(leader.stdout.readline(), "begin\n")
+        for path in (self.state / "runs").iterdir():
+            os.utime(path, (time.time() - 3700,) * 2)
+        self.assertEqual(self.run_cli("-q", "--no-wait", "--slots", "9", "--", "true", cwd=self.project("other")).returncode, 0)
+        self.assertEqual((leader.communicate(timeout=30), follower.communicate(timeout=30)), (("finish\n", "error\n"), ("begin\nfinish\n", "error\n")))
+        self.assertEqual((leader.returncode, follower.returncode, count.read_text()), (23, 23, "x\n"))
+        kept = list((self.state / "runs").iterdir())
+        for path in kept:
+            os.utime(path, (time.time() - 3700,) * 2)
+        self.run_cli("-q", "--", "true", cwd=self.project("other"))
+        self.assertEqual((len(kept), [p for p in kept if p.exists()]), (3, []))
+
     def test_closed_descriptors_never_become_lock_files(self) -> None:
         line = " ".join([*COMMAND, "--coalesce", "--", "sh", "-c", "'echo out-line; echo err-line >&2; cat; exit 3'"])
         done = subprocess.run(["sh", "-c", f"{line} <&- >&- 2>&-; exit $?"], cwd=self.work, env=self.env(), timeout=60)
@@ -165,6 +247,30 @@ class State(Harness):
             self.assertIn("lock file unusable", done.stderr)
             self.assertIn("slot-000.lock", done.stderr)
         self.assertEqual(self.tickets(), [])
+
+    def test_a_held_counter_does_not_hold_up_a_signal(self) -> None:
+        self.run_cli("-q", "--", "true")
+        fd = queue.try_lock(self.state / "sequence")
+        try:
+            proc = self.start("-q", "--", "true")
+            time.sleep(0.5)
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(10), -signal.SIGTERM)
+        finally:
+            os.close(fd)
+
+    def test_a_damaged_counter_lets_nobody_pass_a_waiter(self) -> None:
+        self.run_cli("-q", "--", "true")
+        (self.state / "sequence").write_text("100\n")
+        command, release = self.gate()
+        holder = self.start("-q", "--", *command)
+        self.wait_for(lambda: self.tickets(), what="the holder")
+        (self.state / "sequence").write_text("1 damaged")
+        waiter = self.start("-q", "--", "true")
+        self.wait_for(lambda: len(self.tickets()) == 2, what="the waiter")
+        self.assertEqual([int(t.id[:20]) for t in self.tickets()], [101, 102])
+        release.touch()
+        self.assertEqual((holder.wait(30), waiter.wait(30)), (0, 0))
 
     def test_a_lost_counter_and_a_foreign_ticket(self) -> None:
         self.run_cli("-q", "--", "true")
@@ -191,11 +297,11 @@ class State(Harness):
         self.assertIn(done.returncode, (0, 2), done.stderr)
 
     def test_every_secret_is_masked(self) -> None:
-        script = "echo https://pub.example/a && curl https://user:SECRET1@priv.example/b ftp://u:SECRET2@h/ http://a:b/c@d"
+        script = "echo https://pub.example/a && curl https://user:SECRET1@priv.example/b ftp://u:SECRET2@h/ http://a:b/c@d http://:SECRET5@h http://u:SECRET6@SECRET7@h"
         self.run_cli("--dry-run", "-q", "--", "sh", "-c", script, "--auth", "--password=SECRET3", "--token", "SECRET4", "x")
         written = "".join(p.read_text() for p in self.state.rglob("*") if p.is_file())
         self.assertNotIn("SECRET", written)
-        self.assertIn("https://user:***@priv.example/b ftp://u:***@h/ http://a:b/c@d --auth --password=*** --token *** x", written)
+        self.assertIn("https://user:***@priv.example/b ftp://u:***@h/ http://a:b/c@d http://:***@h http://u:***@h --auth --password=*** --token *** x", written)
 
 
 class CommandLine(Harness):
@@ -212,3 +318,30 @@ class CommandLine(Harness):
         done = self.run_cli("--help=1")
         self.assertEqual(done.returncode, 2)
         self.assertIn("ignored explicit argument", done.stderr)
+
+    def test_no_wait_wins_wherever_it_stands(self) -> None:
+        command, release = self.gate()
+        holder = self.start("-q", "--", *command)
+        self.wait_for(lambda: self.tickets(), what="the holder")
+        for args in (("--no-wait", "--max-wait", "30s"), ("--max-wait", "30s", "--no-wait")):
+            self.assertEqual(self.run_cli("-q", *args, "--", "true", timeout=20).returncode, 75)
+        release.touch()
+        self.assertEqual(holder.wait(30), 0)
+
+    def test_values_and_short_names_that_0x_took(self) -> None:
+        for args in (("--project", "-14", "--", "true"), ("--slots", "+2", "--", "true"), ("--weight=+1", "--", "true"), ("status", "--js"), ("stats", "--sin", "5"), ("stats", "--since=5", "--j")):
+            done = self.run_cli(*args)
+            self.assertEqual(done.returncode, 0, f"{args}: {done.stderr}")
+        for args in (("--slots", "-2", "--", "true"), ("--project", "-x", "--", "true"), ("status", "--since", "5"), ("status", "--json=1"), ("stats", "--")):
+            self.assertEqual(self.run_cli(*args).returncode, 2, args)
+
+    def test_text_without_an_interpreter_line_is_not_run(self) -> None:
+        script = self.work / "text"
+        script.write_text("echo ran\n")
+        script.chmod(0o755)
+        for args in ((), ("--coalesce",)):
+            for name in ("./text", "text"):
+                done = self.run_cli("-q", *args, "--", name, PATH=f"{self.work}:{os.environ['PATH']}")
+                self.assertEqual((done.returncode, done.stdout), (126, ""))
+                self.assertIn("cannot run", done.stderr)
+        self.assertEqual(self.run_cli("-q", "--", "no-such-program").returncode, 127)

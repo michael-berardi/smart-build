@@ -148,10 +148,13 @@ fn hide_url_password(arg: String) -> String {
         out.push_str(rest.slice(0, start));
         rest = rest.slice(start, rest.len());
         let user = until(rest.clone(), ":/@");
-        if user == 0 || user == rest.len() || rest.slice(user, user + 1) != ":" { continue; }
+        if user == rest.len() || rest.slice(user, user + 1) != ":" { continue; }
         let after = rest.slice(user + 1, rest.len());
-        let password = until(after.clone(), "@/");
-        if password == 0 || password == after.len() || after.slice(password, password + 1) != "@" { continue; }
+        // The host starts after the last "@": a password may have one itself.
+        let part = after.slice(0, until(after.clone(), "/?#"));
+        let pieces = part.split("@");
+        if pieces.len() < 2 { continue; }
+        let password = part.len() - pieces[pieces.len() - 1].len() - 1;
         out.push_str(format!("{}:***", rest.slice(0, user)));
         rest = after.slice(password, after.len());
     }

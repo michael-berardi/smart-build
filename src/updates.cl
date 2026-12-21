@@ -175,11 +175,11 @@ pub fn worker() {
 
 // ---------------------------------------------------------------- install and rollback
 
-/// The install.sh home when this program runs from it (<home>/bin/smart-build), else "".
+/// The install.sh home when this program runs from it (<home>/bin/smart-build), else "". The bin folder may be a link.
 fn installer_home() -> String {
     let chosen = os::env("SMART_BUILD_HOME");
     let home = os::real_directory(if chosen != "" { queue::expand(chosen) } else { std::path::join(std::env::home_dir(), ".smart-build") });
-    if home != "" && os::self_path() == format!("{}/bin/smart-build", home) { home } else { "" }
+    if home != "" && os::self_path() == format!("{}/smart-build", os::real_directory(format!("{}/bin", home))) { home } else { "" }
 }
 fn unmanaged() -> String {
     format!("this copy was not installed by install.sh, so it is not replaced; update it the way you installed it, or run: curl -fsSL {}/releases/latest/download/install.sh | sh", repository())
@@ -247,7 +247,7 @@ fn restore_venv(home: String) -> String {
     let had = std::fs::is_dir(venv.clone());  // the link folder the installer left for old launchers
     if had && !os::rename_file(venv.clone(), failed.clone()) { return os::last_error(); }
     let moved = os::rename_file(format!("{}/venv.previous", home), venv.clone());
-    let linked = moved && os::relink("../venv/bin/smart-build", format!("{}/bin/smart-build", home));
+    let linked = moved && os::relink(format!("{}/venv/bin/smart-build", home), format!("{}/bin/smart-build", home));
     if linked {
         if had { let _gone = std::fs::remove_dir_all(failed); }
         return "";

@@ -17,8 +17,11 @@ if [ -n "${SMART_BUILD_RELEASE_BASE:-}" ]; then BASE="$SMART_BUILD_RELEASE_BASE"
 elif [ -n "${SMART_BUILD_VERSION:-}" ]; then BASE="https://github.com/$REPO/releases/download/v${SMART_BUILD_VERSION#v}"
 else BASE="https://github.com/$REPO/releases/latest/download"; fi
 
-say() { printf '%s\n' "$*" 2>/dev/null || :; }  # a reader that has gone does not stop the install
-die() { printf 'smart-build install: %s\n' "$*" >&2; exit 1; }
+# A reader that has gone does not stop the install. Written by a subshell, because some shells keep what they could not
+# write and hand it to the next command substitution.
+say() { (printf '%s\n' "$*") 2>/dev/null || :; }
+warn() { (printf 'smart-build install: %s\n' "$*" >&2) || :; }
+die() { warn "$*"; exit 1; }
 
 if command -v curl >/dev/null 2>&1; then fetch() {
   # An https address never leads to an unencrypted one, whatever it redirects to.
@@ -61,7 +64,7 @@ undo() {
     if [ -f "$OLD" ] || [ -L "$OLD" ]; then mv -f "$OLD" "$PROGRAM"; else rm -f "$PROGRAM"; fi
   fi
   if [ -d "$STALE" ]; then mv "$STALE" "$VENV.previous"; fi
-  [ -z "$PROGRAM_CHANGED" ] || printf 'smart-build install: did not finish; the earlier state is back\n' >&2
+  [ -z "$PROGRAM_CHANGED" ] || warn "did not finish; the earlier state is back"
 }
 # finish: everything is in place, so the earlier program becomes the one --rollback restores. Nothing is removed before
 # that has worked; if it does not, undo is still possible.
@@ -72,7 +75,7 @@ finish() {
   elif [ -f "$OLD" ] && [ ! -L "$OLD" ]; then mv -f "$OLD" "$PROGRAM.previous" || return 1; fi
   if [ -d "$STALE" ]; then
     chmod -R u+rwX "$STALE" 2>/dev/null
-    rm -rf "$STALE" || printf 'smart-build install: %s is no longer needed; remove it\n' "$STALE" >&2
+    rm -rf "$STALE" || warn "$STALE is no longer needed; remove it"
   fi
 }
 # leave <status>: the end of every run. Nothing stops this part or stays behind.
@@ -83,7 +86,7 @@ leave() {
   if [ -n "$LOCK" ] && [ "$(holder)" = "$$" ]; then
     if [ -n "$PROGRAM" ]; then
       if [ -n "$DONE" ] && ! finish; then
-        printf 'smart-build install: cannot keep the earlier version for --rollback\n' >&2
+        warn "cannot keep the earlier version for --rollback"
         DONE=""; status=1
       fi
       [ -n "$DONE" ] || undo
@@ -176,7 +179,7 @@ main() {
   MARK="# smart-build-installer-shim"
   if [ -e "$SHIM" ] || [ -L "$SHIM" ]; then
     if [ -L "$SHIM" ] || { ! grep -qF "$MARK" "$SHIM" 2>/dev/null && ! grep -qF "exec \"$HOME_DIR/" "$SHIM" 2>/dev/null; }; then
-      say "Left $SHIM alone: it was not written by this installer."
+      say "Left $SHIM alone: it was not written by this installer. To use the new version, remove it (for uv or pipx: uninstall smart-build there) and run this again."
       DONE=1
       say "smart-build $VERSION installed ($PROGRAM)."
       return 0
