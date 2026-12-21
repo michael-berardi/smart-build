@@ -12,13 +12,12 @@ On a terminal, after `smart-build status` or `smart-build --version`, Smart Buil
 standard error:
 
 ```text
-smart-build 0.5.0 available (you have 0.4.0) · run: smart-build update
+smart-build 1.1.0 available (you have 1.0.0) · run: smart-build update
 turn on automatic updates: smart-build update --auto on · skip: smart-build update --skip
 ```
 
 The second line is dimmed. A version's notice shows at most once a day. Skipped versions stay quiet until a
 newer one comes out. There is no notice with `--json`, or when standard output or standard error is not a terminal.
-For uv and pipx installs, `run:` shows the package manager's command.
 
 ## Commands
 
@@ -33,14 +32,14 @@ smart-build update --checks off  # no daily check and no notice
 smart-build update --rollback    # go back to the version before the last update (install.sh installs)
 ```
 
-On a terminal, `update` asks `Install 0.5.0 now? [Y/n]`. After the first install it asks once
+On a terminal, `update` asks `Install 1.1.0 now? [Y/n]`. After the first install it asks once
 `Install future updates automatically? [y/N]` and remembers the answer. When it is not on a terminal,
 `update` installs without asking, because running the command is the consent.
 
 ## The check
 
-The check is one anonymous GET of the public latest-release record of the repository in the package metadata
-(`https://api.github.com/repos/<owner>/<repo>/releases/latest`). It sends a fixed User-Agent
+The check is one anonymous GET of the public latest-release record of this repository
+(`https://api.github.com/repos/<owner>/<repo>/releases/latest`), made with `curl`. It sends a fixed User-Agent
 (`smart-build-update-check`) and nothing else: no identifier, no installed version, no usage or machine data.
 It runs at most once every 24 hours, in a detached low-priority process with a 4-second timeout. A failure
 is recorded with its cause, shown by `update --check` and `update --auto status`, and not retried until
@@ -59,15 +58,16 @@ version keeps working, `update --auto status` shows why, and the notice appears 
 ## How each install is updated
 
 - **install.sh** (`~/.smart-build`): `update` downloads the release's `install.sh` and `SHA256SUMS` and checks
-  the installer's SHA-256 before running it. The installer checks the wheel's SHA-256 before it changes
-  anything. Then it swaps the new venv in and keeps the old one as `venv.previous` for `update --rollback`.
-  The new version deletes that copy after its first build or `status`, so there is never more than one.
-  A rollback also skips the version you rolled back from. If you installed with a custom `SMART_BUILD_HOME`,
-  set it when you run `update`.
-- **uv / pipx**: `update` runs `uv tool install --force git+<repository>@v<new>` (or the `pipx install --force`
-  equivalent), so your files stay with the package manager. Use the manager to go back.
-- **Anything else** (a source checkout, a pip install into your own venv): `update` replaces nothing and tells
-  you how to update.
+  the installer's SHA-256 before running it. The installer checks the program's SHA-256 and that it runs before it
+  changes anything. Then it swaps the new program in and keeps the old one as `bin/smart-build.previous` for
+  `update --rollback`. The new version deletes that copy after its first build or `status`, so there is never more
+  than one. A rollback also skips the version you rolled back from. If you installed with a custom
+  `SMART_BUILD_HOME`, set it when you run `update`.
+- **0.x installed by install.sh** (a Python venv): its `update` moves to 1.x the same way. The venv is kept as
+  `venv.previous` until the first build, and a link in its place keeps launchers written for 0.x working.
+- **0.x installed by uv or pipx**: `update` cannot build 1.x, says so and changes nothing. Run install.sh, then
+  uninstall the old copy with the package manager.
+- **Anything else** (a program you built yourself): `update` replaces nothing and tells you how to update.
 
 Downloads go to a temporary folder that is deleted whether the install succeeds or fails.
 

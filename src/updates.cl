@@ -3,11 +3,11 @@
 
 const DAY: f64 = 86400.0;
 
-fn repository() -> String { "michael-berardi/smart-build" }
+fn repository() -> String { "https://github.com/michael-berardi/smart-build" }
 fn release_url() -> String {
     let local = os::env("SMART_BUILD_UPDATE_API").trim();  // a local release server, for tests
     if local != "" { return local; }
-    format!("https://api.github.com/repos/{}/releases/latest", repository())
+    format!("{}/releases/latest", repository().replace("https://github.com/", "https://api.github.com/repos/"))
 }
 
 struct Release { version: String, notes: String, script: String, sums: String }
@@ -181,7 +181,7 @@ fn installer_home() -> String {
     if home != "" && os::self_path() == format!("{}/bin/smart-build", home) { home } else { "" }
 }
 fn unmanaged() -> String {
-    format!("this copy was not installed by install.sh, so it is not replaced; update it the way you installed it, or run: curl -fsSL https://github.com/{}/releases/latest/download/install.sh | sh", repository())
+    format!("this copy was not installed by install.sh, so it is not replaced; update it the way you installed it, or run: curl -fsSL {}/releases/latest/download/install.sh | sh", repository())
 }
 fn checksum_for(name: String, sums: String) -> String {
     let lines = sums.split("\n");

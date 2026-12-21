@@ -62,7 +62,8 @@ echo "== Linux"
 # One arm64 container builds both: the x86_64 program is cross-compiled, never emulated.
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" --exclude build -cf - clack smart-build | docker run --rm -i --platform linux/arm64 debian:bookworm-slim sh -euc '
   { apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev gcc-x86-64-linux-gnu libc6-dev-amd64-cross; } >/dev/null 2>&1
-  ln -s /usr/x86_64-linux-gnu/lib /usr/lib/x86_64-linux-gnu  # where the cross libm.a, a linker script, looks
+  # The cross libm.a is a linker script that names its parts by their native paths.
+  mkdir -p /usr/lib/x86_64-linux-gnu && ln -sf /usr/x86_64-linux-gnu/lib/*.a /usr/lib/x86_64-linux-gnu/
   mkdir /w && tar -xf - -C /w && cd /w/clack && ./build.sh >/dev/null
   printf "#!/bin/sh\nexec gcc -static-pie \"\$@\"\n" > /usr/local/bin/gcc-static
   printf "#!/bin/sh\nexec x86_64-linux-gnu-gcc -static-pie \"\$@\"\n" > /usr/local/bin/x86_64-linux-gnu-static-gcc

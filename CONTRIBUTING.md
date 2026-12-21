@@ -3,7 +3,8 @@
 ## Tests
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests
+clack build --release . && clack test .
+python3 -m unittest discover -s tests   # drives .clack-out/smart-build
 ./scripts/test-linux.sh   # the same suite on Linux, in Docker
 ```
 
@@ -19,4 +20,4 @@ Timing depends on the host.
 
 ## Style
 
-Standard library only. Every refusal names its cause. No silent fallbacks.
+Policy lives in the Clack sources (`src/`); `c/native.c` only wraps the operating system. No libraries. Every refusal names its cause. No silent fallbacks.

@@ -26,13 +26,13 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SMART = f"{shlex.quote(sys.executable)} -m smart_build --slots 2 --project {{project}} --"
+BINARY = os.environ.get("SMART_BUILD_TEST_BIN") or str(ROOT / ".clack-out" / "smart-build")
+SMART = f"{shlex.quote(BINARY)} --slots 2 --project {{project}} --"
 
 
 def tool_env(state: Path) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SMART_BUILD", "BUILD_QUEUE"))}
     env.update(
-        PYTHONPATH=str(ROOT / "src"),
         SMART_BUILD_STATE_DIR=str(state / "smart"),
         SMART_BUILD_MEMORY_FLOOR="0",
         LDS_BUILD_QUEUE_STATE_DIR=str(state / "baseline"),

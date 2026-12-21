@@ -2,7 +2,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/michael-berardi/smart-build?style=flat-square&label=release)](https://github.com/michael-berardi/smart-build/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![Written in Clack](https://img.shields.io/badge/written_in-Clack-555?style=flat-square)](clack.toml)
 [![Dependencies](https://img.shields.io/badge/dependencies-0_%C2%B7_no_daemon-555?style=flat-square)](#how-it-works)
 
 **Run heavy builds across terminals and coding agents without grinding your machine to a halt.**
@@ -13,8 +13,8 @@ A per-user queue for heavy builds and tests on macOS and Linux. Use it when seve
 terminals or coding agents share a machine: cap concurrent builds, serialize each
 Git work tree, and share identical queued commands with `--coalesce`.
 
-Python 3.10+; no runtime dependencies or daemon. Commands you do not wrap are not queued.
-Windows users need WSL.
+One native program of about 400 KB: no runtime, no dependencies, no daemon. Commands you do not wrap are not
+queued. Windows users need WSL.
 
 ## Install
 
@@ -24,7 +24,8 @@ On macOS or Linux (including WSL):
 curl -fsSL https://github.com/michael-berardi/smart-build/releases/latest/download/install.sh | sh
 ```
 
-The installer verifies the release wheel and creates a private venv. Update with
+The installer picks the program for your machine (macOS 13+ on Apple silicon or Intel, Linux on x86_64 or arm64),
+checks its SHA-256 and proves it runs before replacing anything. It also upgrades 0.x installs in place. Update with
 `smart-build update`; follow its PATH instructions. See [location overrides](scripts/install.sh).
 
 On Windows, this PowerShell command prints WSL setup instructions and returns an
@@ -34,25 +35,16 @@ error; it does not install a native Windows build:
 irm https://github.com/michael-berardi/smart-build/releases/latest/download/install.ps1 | iex
 ```
 
-Or install the pinned version with uv or pipx:
-
-```sh
-uv tool install "git+https://github.com/michael-berardi/smart-build@v0.4.0"
-# or:
-pipx install "git+https://github.com/michael-berardi/smart-build@v0.4.0"
-```
+Versions 0.x could also be installed with uv or pipx. 1.0 is not a Python package: run the installer above, then
+`uv tool uninstall smart-build` or `pipx uninstall smart-build`.
 
 ### From source
 
-From a downloaded or cloned checkout:
+With [Clack](https://github.com/michael-berardi/clack) 0.5.2 or newer and a C compiler, from a checkout:
 
 ```sh
-python3 -m venv .venv && .venv/bin/python -m pip install .
-. .venv/bin/activate
+clack build --release .          # writes .clack-out/smart-build
 ```
-
-The build backend may require network access. Remove `.venv` to uninstall.
-Without installing: `PYTHONPATH=src python3 -m smart_build --help`.
 
 ## Updates
 
@@ -64,7 +56,7 @@ See [docs/updates.md](docs/updates.md).
 ## Use
 
 ```sh
-smart-build -- python3 -c 'print("build complete")'
+smart-build -- make
 smart-build -- npm run build
 smart-build -- cargo build --release
 smart-build --weight 2 --timeout 30m -- ./scripts/release.sh
@@ -140,8 +132,7 @@ Copy [the skill](skills/smart-build/SKILL.md) into your agent's skills folder, o
 it to prefix heavy commands with `smart-build --` and keep `--max-wait` shorter than
 its own tool timeout. Do not wrap dev servers or watchers.
 
-Python callers can use `smart_build.queue.Lease` as a context manager with a prepared
-state directory and project keys from `resolve_project`. See [the design](docs/DESIGN.md)
+Programs embed the queue by running `smart-build -- <command>`. See [the design](docs/DESIGN.md)
 for locking, nesting, process supervision and limits.
 
 ## How it works
@@ -170,7 +161,8 @@ timings and exit status. Details are in [PRIVACY.md](PRIVACY.md).
 ## Development
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -s tests
+clack build --release . && clack test .
+python3 -m unittest discover -s tests   # drives the built program; Python is needed only here
 ./scripts/test-linux.sh       # requires Docker; may start Colima
 ./scripts/test-install.sh     # macOS, Ubuntu and PowerShell; requires Docker
 python3 bench/compare.py      # isolated synthetic workloads

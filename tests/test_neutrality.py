@@ -52,6 +52,8 @@ OWN_REPO_URL = re.compile(
     r"(?=$|[/@\s\"'<>`)#?])"
 )
 
+# The README may also show this repository's release badge and link to sibling tools of the same publisher.
+README_LINK = re.compile(r"https://(?:github\.com|img\.shields\.io/github/v/release)/michael-berardi(?:/[\w-]+)?(?=[/?)])")
 
 # Documented allowlist: {relative path: {line number: reason}}. Empty today; any
 # entry added later must say why the match is acceptable (for example a product's
@@ -134,6 +136,8 @@ class NeutralityTests(unittest.TestCase):
                 if lineno in ALLOWED.get(rel, {}):
                     continue
                 scanned = OWN_REPO_URL.sub("", line)
+                if rel == "README.md":
+                    scanned = README_LINK.sub("", scanned)
                 for match in pattern.finditer(scanned):
                     hits.append(f"{rel}:{lineno}: {match.group(0)!r} in {line.strip()[:120]}")
         return hits

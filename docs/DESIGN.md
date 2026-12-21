@@ -54,14 +54,14 @@ continues; a directory that moved or was re-pointed while it waited is refused.
 ## Memory gate
 
 When it is a build's turn, Smart Build reads available memory (`MemAvailable` on Linux; free, inactive, speculative
-and purgeable pages from `vm_stat` on macOS). If it is under the floor and at least one other build is running, the
+and purgeable pages from the kernel on macOS). If it is under the floor and at least one other build is running, the
 build waits. A build is never held when nothing else is running, so a machine that is short of memory for other
 reasons still makes progress.
 
 ## Running the command
 
-The command runs in a new process group led by a small guard process (`_guard.py`, started with `python -I -S`). The
-guard forks the command, restores the signal defaults Python changes (SIGPIPE, SIGXFSZ), and waits.
+The command runs in a new process group led by a small guard process, a fork of Smart Build that has closed
+everything it does not need. The guard forks the command and waits.
 
 On a terminal, the group gets the foreground, so prompts, Ctrl-C and Ctrl-\ reach the command directly. When Ctrl-Z
 stops the command, Smart Build takes the terminal back and stops its own job (SIGTSTP to its process group), so the

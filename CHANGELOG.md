@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.0 - 2026-12-21
+
+Smart Build is now one native program written in [Clack](https://github.com/michael-berardi/clack). Python is no
+longer needed. Commands, options, exit statuses, output, the state folder and the queue protocol are unchanged, so
+0.x and 1.0 copies on one machine take turns in the same queue.
+
+### Changed
+- The installer downloads a signed macOS program (Apple silicon and Intel, macOS 13+) or a static Linux program
+  (x86_64 and arm64) instead of a Python wheel. It checks the SHA-256 and that the program runs before it replaces
+  anything, and upgrades 0.x installs in place. `smart-build update` in 0.x installs from install.sh does the same.
+- `smart-build update --rollback` right after the upgrade goes back to the 0.x copy.
+- The update check runs `curl`.
+
+### Removed
+- The Python package, with its `smart_build.queue.Lease` embedding API and the uv and pipx installs. Embed the queue
+  by running `smart-build -- <command>`. uv and pipx copies keep working on 0.x; their `update` names the installer.
+
 ## 0.4.0 (2026-11-26)
 
 - Update notices. On a terminal, `status` and `--version` say when a newer release exists, at most once a day
