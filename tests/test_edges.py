@@ -165,14 +165,15 @@ class Output(Harness):
         self.assertEqual(proc.wait(20), 124)
         self.assertLess(time.monotonic() - began, 10)
 
-    def shared_pair(self, script: str, *follower: str, first: tuple[str, ...] = ()) -> tuple[subprocess.Popen, subprocess.Popen]:
+    def shared_pair(self, script: str, *follower: str, limit: tuple[str, ...] = ()) -> tuple[subprocess.Popen, subprocess.Popen]:
         """A build and one that shares it, both started as soon as the blocker before them ends."""
         shared = self.project("shared")
         _, release = self.gate()
         self.start("--slots", "1", "-q", "--", "sh", "-c", f'while [ ! -e "{release}" ]; do sleep 0.05; done', cwd=self.project("blocker"))
         self.wait_for(lambda: [t for t in self.tickets() if t.state == queue.STATE_RUNNING], what="the blocker")
         args = ("--coalesce", "-q", "--slots", "1")
-        leader = self.start(*args, *first, "--", "sh", "-c", script, cwd=shared)
+        leader = subprocess.Popen([*limit, *COMMAND, *args, "--", "sh", "-c", script], cwd=shared, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(leader)
         self.wait_for(lambda: len(self.tickets()) == 2, what="the leader")
         second = self.start(*args, *follower, "--", "sh", "-c", script, cwd=shared)
         self.wait_for(lambda: [t for t in self.tickets() if t.state == queue.STATE_FOLLOWING], what="the follower")
@@ -199,17 +200,27 @@ class Output(Harness):
         both = self.shared_pair("(sleep 6; echo end >&2) & echo started; exit 23")
         self.assertEqual([(p.communicate(timeout=60), p.returncode) for p in both], [(("started\n", "end\n"), 23)] * 2)
 
+    # Files of this program and its children end at 24 KiB, as on a full disk.
+    LIMITED = (sys.executable, "-c", "import os,resource,signal,sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (24576, 24576)); os.execv(sys.argv[1], sys.argv[1:])")
+
     def test_nothing_is_lost_when_the_shared_output_cannot_be_written(self) -> None:
         script = "import os; os.write(1, b'A' * 49152); os.write(1, b'B' * 32768)"
-        limited = [sys.executable, "-c", "import os,resource,signal,sys; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (24576, 24576)); os.execv(sys.argv[1], sys.argv[1:])"]
         for pause in (0, 1):
-            proc = subprocess.Popen([*limited, *COMMAND, "-q", "--coalesce", "--", sys.executable, "-c", script], cwd=self.work, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen([*self.LIMITED, *COMMAND, "-q", "--coalesce", "--", sys.executable, "-c", script], cwd=self.work, env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.procs.append(proc)
             time.sleep(pause)
             out, err = proc.communicate(timeout=30)
             self.assertEqual((proc.returncode, out), (0, "A" * 49152 + "B" * 32768))
             self.assertIn("cannot write the shared output", err)
             self.assertEqual(list((self.state / "runs").glob("*.result")), [])
+
+    def test_who_shares_a_build_without_a_result_says_so(self) -> None:
+        both = self.shared_pair("head -c 49152 /dev/zero; sleep 1", limit=self.LIMITED)
+        (out, err), (again, said) = [p.communicate(timeout=60) for p in both]
+        self.assertEqual((len(out), both[0].returncode, both[1].returncode), (49152, 0, 0))
+        self.assertIn("cannot write the shared output", err)
+        self.assertEqual(len(again), 24576 + 49152)
+        self.assertIn("the output so far is incomplete, and starts again from here", said)
 
     def test_shared_output_in_use_is_never_removed(self) -> None:
         count = self.tmp / "count"

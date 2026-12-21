@@ -19,14 +19,14 @@ Unicode tables.)
 
 ### Fixed
 - The command line kept in tickets and the event log masks every URL password, not only the first in an argument, also
-  one without a user name or with an `@` in it, and a secret option that directly follows another one
-  (`--auth --password=...`).
+  one without a user name or with an `@` in it, and a secret option that directly follows another one (`--auth
+  --password=...`).
 - `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
-  signals at once, and a reader that is only slow receives all output. The turn is given back as soon as the command
-  has ended, so a paused reader keeps no other build waiting.
+  signals at once, and a reader that is only slow receives all output. The turn is given back before the reader has
+  caught up, so a paused reader keeps no other build waiting.
 - Shared output that cannot be written, because the disk is full, is reported, still reaches the build's own caller
-  complete, and is never passed off as the whole result to the others. Shared output still in use is no longer removed
-  after an hour without a change.
+  complete, and is never passed off as the whole result to the others: they run the build themselves, and say so when
+  they had already printed part of it. Shared output still in use is no longer removed after an hour without a change.
 - A damaged or reset sequence counter lets no new build pass one that waits.
 - With standard input, output or error closed by the caller, their numbers no longer go to lock files.
 - Two installs of the same folder at once wait for each other.

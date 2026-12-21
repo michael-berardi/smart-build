@@ -119,13 +119,13 @@ Agents and editors often ask for the same build several times while one is alrea
 the second and later callers attach to the first identical command (same arguments, same directory) that has not
 started yet. They print its output as it runs and exit with its status. A build that is already running is never
 shared, because it may have started before your latest change. If the first caller interrupts its build, the
-others run it themselves. Followers keep their own `--max-wait` and `--timeout`, and get stdout and stderr
+others run it themselves, and say so on stderr when they had already printed part of the output. Followers keep their own `--max-wait` and `--timeout`, and get stdout and stderr
 separately.
 
 With `--coalesce`, every build's output goes through a pipe and its stdin is closed, even when nobody joins it,
 because a later caller may still join. (A call nested inside another build is never shared and keeps both.) Programs that color only on a terminal print plain text, and the build cannot
 prompt. Leave it off for interactive work. If the command leaves something running that still writes to its output,
-that output is waited for, but for no longer than ten seconds or the `--timeout`.
+the build keeps its turn and waits for that output, but for no longer than ten seconds or the `--timeout`.
 
 ## Agents and embedding
 

@@ -69,7 +69,8 @@ fn share_result(l: &mut Lease, first: String, timeout: f64) -> i64 {
             checked = os::mono();
             if !os::is_locked(format!("{}/tickets/{}.lock", l.state, leader)) {
                 if queue::run_result(l.state.clone(), leader.clone()) < 0 {
-                    queue::say(l.quiet, "the build being shared stopped without a result; running it here instead");
+                    if out + err == 0 { queue::say(l.quiet, "the build being shared stopped without a result; running it here instead"); }
+                    else { complain("the build being shared stopped without a result; the output so far is incomplete, and starts again from here"); }
                     queue::unfollow(&mut *l);
                     return -1;
                 }
