@@ -62,6 +62,7 @@ echo "== Linux"
 # One arm64 container builds both: the x86_64 program is cross-compiled, never emulated.
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" --exclude build -cf - clack smart-build | docker run --rm -i --platform linux/arm64 debian:bookworm-slim sh -euc '
   { apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev gcc-x86-64-linux-gnu libc6-dev-amd64-cross; } >/dev/null 2>&1
+  ln -s /usr/x86_64-linux-gnu/lib /usr/lib/x86_64-linux-gnu  # where the cross libm.a, a linker script, looks
   mkdir /w && tar -xf - -C /w && cd /w/clack && ./build.sh >/dev/null
   printf "#!/bin/sh\nexec gcc -static-pie \"\$@\"\n" > /usr/local/bin/gcc-static
   printf "#!/bin/sh\nexec x86_64-linux-gnu-gcc -static-pie \"\$@\"\n" > /usr/local/bin/x86_64-linux-gnu-static-gcc
@@ -70,7 +71,8 @@ COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" --exclude build -cf - clack smart
   CC=gcc-static /w/clack/build/clack build --release --strip -o /w/linux-arm64 . >&2
   CC=x86_64-linux-gnu-static-gcc AR=x86_64-linux-gnu-ar /w/clack/build/clack build --release --strip --target x86_64-unknown-linux-gnu -o /w/linux-x86_64 . >&2
   tar -C /w -cf - linux-arm64 linux-x86_64
-' | tar -xf - -C "$STAGE/linux"
+' > "$STAGE/linux.tar" || die "the Linux build failed"
+tar -xf "$STAGE/linux.tar" -C "$STAGE/linux"
 for arch in arm64 x86_64; do
   file "$STAGE/linux/linux-$arch" | grep -Eq 'static-pie linked|statically linked' || die "the Linux $arch program is not static"
   pack "linux-$arch" "$STAGE/linux/linux-$arch"
