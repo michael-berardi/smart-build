@@ -67,7 +67,7 @@ main() {
   esac
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/smart-build-install.XXXXXX") || die "cannot create a temporary folder"
   STAGED=""
-  UNDO=""
+  UNDO=""; code=0
   trap 'code=$?; [ "$code" = 0 ] || undo; rm -rf "$TMP"; [ -z "$STAGED" ] || rm -f "$STAGED"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -113,7 +113,7 @@ main() {
     rm -rf "$VENV.previous" "$VENV.old" "$VENV.new"
     { mkdir -p "$VENV.new/bin" && ln -s ../../bin/smart-build "$VENV.new/bin/smart-build"; } || die "cannot write to $HOME_DIR"
     UNDO="$UNDO venv"
-    mv "$VENV" "$VENV.previous" && mv "$VENV.new" "$VENV" || die "cannot move the old install aside"
+    { mv "$VENV" "$VENV.previous" && mv "$VENV.new" "$VENV"; } || die "cannot move the old install aside"
   fi
 
   # `smart-build` on PATH: a small launcher, so the tool folder can be moved by re-running the installer.
