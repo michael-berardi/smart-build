@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -17,6 +18,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from smart_build import queue, system  # noqa: E402
 from smart_build.queue import Lease, QueueError, resolve_project  # noqa: E402
+
+
+# The command under test: SMART_BUILD_TEST_BIN names a built binary, otherwise the Python reference runs.
+BINARY = os.environ.get("SMART_BUILD_TEST_BIN", "")
+COMMAND = [BINARY] if BINARY else [sys.executable, "-m", "smart_build"]
 
 
 class Harness(unittest.TestCase):
@@ -52,7 +58,7 @@ class Harness(unittest.TestCase):
 
     def start(self, *args: str, cwd: Path | None = None, env: dict | None = None, **kwargs) -> subprocess.Popen:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "smart_build", *args],
+            [*COMMAND, *args],
             cwd=cwd or self.work,
             env=env or self.env(),
             stdout=subprocess.PIPE,
@@ -65,7 +71,7 @@ class Harness(unittest.TestCase):
 
     def run_cli(self, *args: str, cwd: Path | None = None, timeout: float = 60, **env) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, "-m", "smart_build", *args],
+            [*COMMAND, *args],
             cwd=cwd or self.work,
             env=self.env(**env),
             capture_output=True,
@@ -335,7 +341,7 @@ class ProcessTests(Harness):
     def test_ignored_hangup_stays_ignored_like_nohup(self):
         done = self.tmp / "done"
         proc = subprocess.Popen(
-            [sys.executable, "-m", "smart_build", "--", "sh", "-c", f'sleep 1; touch "{done}"'],
+            [*COMMAND, "--", "sh", "-c", f'sleep 1; touch "{done}"'],
             cwd=self.project("n"), env=self.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
         )
@@ -376,7 +382,7 @@ class ProcessTests(Harness):
 
     def test_jobs_auto_sets_unset_parallelism_variables_only(self):
         result = subprocess.run(
-            [sys.executable, "-m", "smart_build", "--slots", "2", "--jobs", "auto", "--",
+            [*COMMAND, "--slots", "2", "--jobs", "auto", "--",
              "sh", "-c", 'echo "$CARGO_BUILD_JOBS $CMAKE_BUILD_PARALLEL_LEVEL $SMART_BUILD_CPU_SHARE"'],
             cwd=self.project("j"),
             env=self.env(CMAKE_BUILD_PARALLEL_LEVEL="3"),
@@ -400,7 +406,7 @@ class QueueBehaviourTests(Harness):
         holder.wait(timeout=30)
 
     def test_nested_call_runs_inside_the_parent_turn(self):
-        inner = f"{sys.executable} -m smart_build --slots 1 -- echo inner"
+        inner = f"{shlex.join(COMMAND)} --slots 1 -- echo inner"
         result = self.run_cli("--slots", "1", "--max-wait", "10", "--", "sh", "-c", inner, cwd=self.project("n"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("inner", result.stdout)
@@ -596,7 +602,7 @@ class TerminalTests(Harness):
         pid, master = pty.fork()
         if pid == 0:  # session leader with the pty as controlling terminal
             os.chdir(self.project("tty"))
-            os.execve(sys.executable, [sys.executable, "-m", "smart_build", *args], self.env())
+            os.execve(COMMAND[0], [*COMMAND, *args], self.env())
         output, pending, deadline = b"", list(keystrokes), time.monotonic() + timeout
         try:
             while time.monotonic() < deadline:
@@ -647,7 +653,7 @@ class TerminalTests(Harness):
         self.assertIn("finished", output)
 
     def test_a_backgrounded_build_leaves_the_terminal_to_the_script(self):
-        script = (f'"{sys.executable}" -m smart_build -- sleep 1 & '
+        script = (f'{shlex.join(COMMAND)} -- sleep 1 & '
                   'printf "name? "; read x; echo "got=$x"; wait')
         status, output = self.run_shell_on_tty(
             script, [("name?", b"hi\n")])
@@ -655,7 +661,7 @@ class TerminalTests(Harness):
         self.assertIn("got=hi", output)
 
     def test_the_terminal_returns_to_the_script_afterwards(self):
-        script = f'"{sys.executable}" -m smart_build -- true; printf "name? "; read x; echo "got=$x"'
+        script = f'{shlex.join(COMMAND)} -- true; printf "name? "; read x; echo "got=$x"'
         status, output = self.run_shell_on_tty(script, [("name?", b"hi\n")])
         self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
         self.assertIn("got=hi", output)

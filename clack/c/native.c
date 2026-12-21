@@ -1,0 +1,745 @@
+/* The operating-system layer of Smart Build: flock(2) locks, private files, machine facts, and running one command in
+ * its own process group behind a guard. Policy (queue order, tickets, messages) lives in the Clack sources. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#else
+#include <sched.h>
+#endif
+
+typedef struct ClackString { char *data; size_t len; size_t cap; } ClackString;
+ClackString clack_str_from_len(const char *s, size_t len);
+
+static char last_error[256];
+static void set_error(int code) { snprintf(last_error, sizeof last_error, "%s", strerror(code)); }
+ClackString sb_last_error(void) { return clack_str_from_len(last_error, strlen(last_error)); }
+
+static char *cstr(ClackString s) {
+    char *p = malloc(s.len + 1);
+    if (!p) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    if (s.len) memcpy(p, s.data, s.len);
+    p[s.len] = '\0';
+    return p;
+}
+
+/* ---- time, identity, randomness ---- */
+static double clock_seconds(clockid_t id) { struct timespec t; clock_gettime(id, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+double sb_now(void) { return clock_seconds(CLOCK_REALTIME); }
+double sb_mono(void) { return clock_seconds(CLOCK_MONOTONIC); }
+int64_t sb_now_ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+int64_t sb_pid(void) { return (int64_t)getpid(); }
+bool sb_isatty(int64_t fd) { return isatty((int)fd) == 1; }
+/* Returns early when a signal arrives, so an interrupted wait ends at once. */
+void sb_sleep_ms(int64_t ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000 }; nanosleep(&t, NULL); }
+
+ClackString sb_random_hex(void) {
+    unsigned char raw[3]; char hex[7];
+    if (getentropy(raw, sizeof raw) != 0) { fputs("smart-build: no system randomness\n", stderr); _exit(1); }
+    snprintf(hex, sizeof hex, "%02x%02x%02x", raw[0], raw[1], raw[2]);
+    return clack_str_from_len(hex, 6);
+}
+
+/* ---- locks ---- */
+#define LOCK_REOPEN_ATTEMPTS 8
+static bool still_at(int fd, const char *path) {
+    struct stat held, now;
+    if (fstat(fd, &held) != 0 || lstat(path, &now) != 0) return false;
+    return S_ISREG(now.st_mode) && held.st_dev == now.st_dev && held.st_ino == now.st_ino;
+}
+static int flock_retry(int fd, int op) { int rc; do rc = flock(fd, op); while (rc != 0 && errno == EINTR); return rc; }
+
+/* The locked fd; -1 while someone else holds it; -2 unusable; -3 cannot lock; -4 replaced on every attempt. */
+int64_t sb_try_lock(ClackString path) {
+    char *p = cstr(path);
+    int64_t out = -4;
+    for (int i = 0; i < LOCK_REOPEN_ATTEMPTS; i++) {
+        int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) { set_error(errno); out = -2; break; }
+        if (flock_retry(fd, LOCK_EX | LOCK_NB) != 0) {
+            int e = errno; close(fd);
+            if (e == EWOULDBLOCK || e == EAGAIN || e == EACCES) { out = -1; break; }
+            set_error(e); out = -3; break;
+        }
+        if (still_at(fd, p)) { out = fd; break; }
+        close(fd);
+    }
+    free(p);
+    return out;
+}
+void sb_unlock(int64_t fd) { if (fd >= 0) { flock_retry((int)fd, LOCK_UN); close((int)fd); } }
+bool sb_is_locked(ClackString path) {
+    char *p = cstr(path);
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(p);
+    if (fd < 0) return false;
+    bool held = flock_retry(fd, LOCK_SH | LOCK_NB) != 0;
+    close(fd);
+    return held;
+}
+
+/* The arrival counter: open and lock, read (-1 when lost or damaged), then write and release. */
+int64_t sb_seq_open(ClackString path) {
+    char *p = cstr(path);
+    int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int e = errno;
+    free(p);
+    if (fd < 0) { set_error(e); return -1; }
+    if (flock_retry(fd, LOCK_EX) != 0) { set_error(errno); close(fd); return -1; }
+    return fd;
+}
+int64_t sb_seq_read(int64_t fd) {
+    char raw[33];
+    ssize_t n = pread((int)fd, raw, 32, 0);
+    if (n <= 0) return -1;
+    raw[n] = '\0';
+    char *s = raw;
+    while (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r') s++;
+    size_t len = strcspn(s, " \n\t\r");
+    if (len == 0 || len > 18 || strspn(s, "0123456789") != len) return -1;
+    return strtoll(s, NULL, 10);
+}
+bool sb_seq_write_close(int64_t fd, int64_t value) {
+    char text[32];
+    int n = snprintf(text, sizeof text, "%lld", (long long)value);
+    bool ok = ftruncate((int)fd, 0) == 0 && pwrite((int)fd, text, (size_t)n, 0) == n;
+    if (!ok) set_error(errno);
+    close((int)fd);
+    return ok;
+}
+
+/* ---- private files ---- */
+static bool write_all(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        p += w; n -= (size_t)w;
+    }
+    return true;
+}
+bool sb_write_private(ClackString path, ClackString text) {
+    char *p = cstr(path);
+    char *tmp = malloc(strlen(p) + 64);
+    unsigned char r[4];
+    if (!tmp || getentropy(r, sizeof r) != 0) { set_error(ENOMEM); free(p); free(tmp); return false; }
+    char *slash = strrchr(p, '/');
+    int dir = slash ? (int)(slash - p) + 1 : 0;
+    sprintf(tmp, "%.*s.%s.%ld.%02x%02x%02x%02x.tmp", dir, p, p + dir, (long)getpid(), r[0], r[1], r[2], r[3]);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write_all(fd, text.data, text.len);
+    if (!ok) set_error(errno);
+    if (fd >= 0 && close(fd) != 0 && ok) { set_error(errno); ok = false; }
+    if (ok && rename(tmp, p) != 0) { set_error(errno); ok = false; }
+    if (!ok && fd >= 0) unlink(tmp);
+    free(p); free(tmp);
+    return ok;
+}
+bool sb_append_private(ClackString path, ClackString text) {
+    char *p = cstr(path);
+    int fd = open(p, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write_all(fd, text.data, text.len);
+    if (!ok) set_error(errno);
+    if (fd >= 0) close(fd);
+    free(p);
+    return ok;
+}
+void sb_unlink(ClackString path) { char *p = cstr(path); (void)unlink(p); free(p); }
+/* Modification time in ns, or -1. Never follows a symlink. */
+int64_t sb_mtime_ns(ClackString path) {
+    char *p = cstr(path); struct stat s; int rc = lstat(p, &s); free(p);
+    if (rc != 0) return -1;
+#ifdef __APPLE__
+    return (int64_t)s.st_mtimespec.tv_sec * 1000000000 + s.st_mtimespec.tv_nsec;
+#else
+    return (int64_t)s.st_mtim.tv_sec * 1000000000 + s.st_mtim.tv_nsec;
+#endif
+}
+/* 0 created or present, 1 failed (sb_last_error says why). */
+int64_t sb_mkdir_private(ClackString path) {
+    char *p = cstr(path);
+    int64_t out = 0;
+    for (char *c = p + 1; ; c++) {
+        if (*c != '/' && *c != '\0') continue;
+        char keep = *c; *c = '\0';
+        if (mkdir(p, 0700) != 0) {
+            int e = errno; struct stat s;
+            if (stat(p, &s) != 0 || !S_ISDIR(s.st_mode)) { set_error(e); out = 1; *c = keep; break; }
+        }
+        *c = keep;
+        if (!keep) break;
+    }
+    free(p);
+    return out;
+}
+/* 0 fine, 1 another user's, 2 writable by others, 3 not writable, 4 cannot be read. */
+int64_t sb_dir_trust(ClackString path) {
+    char *p = cstr(path); struct stat s; int64_t out = 0;
+    if (stat(p, &s) != 0) { set_error(errno); out = 4; }
+    else if (s.st_uid != getuid()) out = 1;
+    else if (s.st_mode & 022) out = 2;
+    else if (access(p, W_OK) != 0) out = 3;
+    free(p);
+    return out;
+}
+int64_t sb_mode(ClackString path) { char *p = cstr(path); struct stat s; int rc = stat(p, &s); free(p); return rc ? -1 : (int64_t)(s.st_mode & 0777); }
+
+/* Symlink-free path spelled the way the kernel spells it, "" when it does not resolve (sb_last_error says why). */
+ClackString sb_real_directory(ClackString path) {
+    char *p = cstr(path), real[PATH_MAX];
+    char *ok = realpath(p, real);
+    int e = errno;
+    free(p);
+    if (!ok) { set_error(e); return clack_str_from_len("", 0); }
+#ifdef F_GETPATH
+    int fd = open(real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        char kernel[PATH_MAX];
+        if (fcntl(fd, F_GETPATH, kernel) == 0 && kernel[0]) snprintf(real, sizeof real, "%s", kernel);
+        close(fd);
+    }
+#endif
+    return clack_str_from_len(real, strlen(real));
+}
+/* Copies path from offset to stdout (1) or stderr (2). The new offset, or -1 when there is no file. */
+int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
+    char *p = cstr(path), buf[65536];
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(p);
+    if (fd < 0) return -1;
+    ssize_t n;
+    while ((n = pread(fd, buf, sizeof buf, offset)) > 0) { (void)write_all((int)sink, buf, (size_t)n); offset += n; }
+    close(fd);
+    return offset;
+}
+
+/* ---- the machine ---- */
+int64_t sb_cpus(void) {
+#ifdef __linux__
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0) return CPU_COUNT(&set);
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? n : 1;
+}
+int64_t sb_total_memory(void) {
+#ifdef __APPLE__
+    int64_t value = 0; size_t size = sizeof value;
+    return sysctlbyname("hw.memsize", &value, &size, NULL, 0) == 0 ? value : -1;
+#else
+    long page = sysconf(_SC_PAGESIZE), pages = sysconf(_SC_PHYS_PAGES);
+    return page > 0 && pages > 0 ? (int64_t)page * pages : -1;
+#endif
+}
+/* Memory a new build could use without swapping, or -1. Same sum as vm_stat's free, inactive, speculative and
+ * purgeable pages; vm_stat prints free without speculative, so the kernel's free_count already holds both. */
+int64_t sb_available_memory(void) {
+#ifdef __APPLE__
+    vm_statistics64_data_t vm; mach_msg_type_number_t count = HOST_VM_INFO64_COUNT; vm_size_t page;
+    mach_port_t host = mach_host_self();
+    if (host_page_size(host, &page) != KERN_SUCCESS || host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) return -1;
+    return ((int64_t)vm.free_count + vm.inactive_count + vm.purgeable_count) * (int64_t)page;
+#else
+    FILE *f = fopen("/proc/meminfo", "re"); char line[256]; long long kib = -1;
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %lld", &kib) == 1) break;
+    fclose(f);
+    return kib < 0 ? -1 : (int64_t)kib * 1024;
+#endif
+}
+
+/* ---- signals ---- */
+static const int FORWARDED[] = { SIGTERM, SIGINT, SIGHUP };
+static const int SURVIVE[] = { SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2 };
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+static volatile sig_atomic_t first_signal, continued, got[NSIG];
+static int wake[2] = { -1, -1 };
+
+static bool is_ignored(int sig) { struct sigaction a; return sigaction(sig, NULL, &a) == 0 && a.sa_handler == SIG_IGN; }
+static void handle(int sig, void (*fn)(int)) {
+    struct sigaction a; memset(&a, 0, sizeof a); a.sa_handler = fn; sigemptyset(&a.sa_mask); sigaction(sig, &a, NULL);
+}
+static void poke(void) { int e = errno; if (wake[1] >= 0) (void)!write(wake[1], "x", 1); errno = e; }
+static void on_forwarded(int sig) { if (!first_signal) first_signal = sig; poke(); }
+static void on_child(int sig) { (void)sig; poke(); }
+static void on_continue(int sig) { (void)sig; continued = 1; poke(); }
+static void on_guard(int sig) { got[sig] = 1; poke(); }
+
+/* From here a stop signal is recorded, not fatal. Signals the caller ignores (nohup, `&`) stay ignored. */
+void sb_catch_signals(void) {
+    handle(SIGPIPE, SIG_IGN);
+    for (size_t i = 0; i < COUNT(FORWARDED); i++) if (!is_ignored(FORWARDED[i])) handle(FORWARDED[i], on_forwarded);
+}
+int64_t sb_interrupted(void) { return first_signal; }
+/* End by the signal, so a shell loop stops the way it does for any other command. */
+void sb_die_by(int64_t sig) {
+    fflush(NULL);
+    handle((int)sig, SIG_DFL);
+    sigset_t set; sigemptyset(&set); sigaddset(&set, (int)sig); sigprocmask(SIG_UNBLOCK, &set, NULL);
+    kill(getpid(), (int)sig);
+    _exit(128 + (int)sig);
+}
+
+static bool open_wake(void) {
+    if (pipe(wake) != 0) return false;
+    for (int i = 0; i < 2; i++) { fcntl(wake[i], F_SETFD, FD_CLOEXEC); fcntl(wake[i], F_SETFL, O_NONBLOCK); }
+    return true;
+}
+static void drain_wake(void) { char b[256]; while (read(wake[0], b, sizeof b) > 0) {} }
+
+/* ---- the guard: first process of the command's group ---- */
+
+/* Live, not zombie, members of a group. -1 when the system will not say. */
+static int group_members(pid_t group, pid_t *out, int max) {
+    int n = 0; bool self = false;
+#ifdef __APPLE__
+    pid_t *raw = calloc((size_t)max, sizeof *raw);
+    if (!raw) return -1;
+    int used = proc_listpids(PROC_PGRP_ONLY, (uint32_t)group, raw, max * (int)sizeof *raw);
+    if (used <= 0) { free(raw); return -1; }
+    for (int i = 0; i < used / (int)sizeof *raw; i++) {
+        if (raw[i] <= 0) continue;
+        if (raw[i] == getpid()) self = true;
+        struct proc_bsdshortinfo info; errno = 0;
+        if (proc_pidinfo(raw[i], PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof info) <= 0) { if (errno == ESRCH) continue; }
+        else if (info.pbsi_status == SZOMB) continue;
+        out[n++] = raw[i];
+    }
+    free(raw);
+#else
+    DIR *d = opendir("/proc"); struct dirent *e;
+    if (!d) return -1;
+    while (n < max && (e = readdir(d))) {
+        if (strspn(e->d_name, "0123456789") != strlen(e->d_name)) continue;
+        char path[300], buf[1024]; snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
+        ssize_t got_bytes = read(fd, buf, sizeof buf - 1); close(fd);
+        if (got_bytes <= 0) continue;
+        buf[got_bytes] = '\0';
+        char *close_paren = strrchr(buf, ')'), state; int ppid, pgrp;
+        if (!close_paren || sscanf(close_paren + 1, " %c %d %d", &state, &ppid, &pgrp) != 3) continue;
+        if (pgrp != group || state == 'Z') continue;
+        out[n] = (pid_t)atoi(e->d_name); if (out[n] == getpid()) self = true; n++;
+    }
+    closedir(d);
+#endif
+    return self ? n : -1;
+}
+#define MAX_MEMBERS 16384
+static pid_t members[MAX_MEMBERS];
+static int others(void) {
+    int n = group_members(getpgrp(), members, MAX_MEMBERS), kept = 0;
+    if (n < 0) return -1;
+    for (int i = 0; i < n; i++) if (members[i] > 0 && members[i] != getpid()) members[kept++] = members[i];
+    return kept;
+}
+static void reap(void) { while (waitpid(-1, NULL, WNOHANG) > 0) {} }
+static void pause_ms(int ms) { double end = sb_mono() + ms / 1000.0; while (sb_mono() < end) sb_sleep_ms(ms < 5 ? ms : 5); }
+
+static void stop_group(double grace, bool command_done) {
+    if (command_done && others() == 0) return;
+    if (killpg(getpgrp(), SIGTERM) != 0 && errno == ESRCH) return;
+    killpg(getpgrp(), SIGCONT);
+    double end = sb_mono() + grace;
+    while (sb_mono() < end) { reap(); if (others() == 0) return; pause_ms(50); }
+    handle(SIGTERM, SIG_IGN);
+    for (int round = 0; round < 3; round++) {
+        int n = others();
+        if (n < 0) { (void)!write(2, "smart-build: cannot list the build's processes; some may still be running\n", 74); return; }
+        if (n == 0) return;
+        for (int i = 0; i < n; i++) kill(members[i], SIGKILL);
+        pause_ms(50); reap();
+    }
+}
+static void die_like(int sig) {
+    if (sig != SIGKILL && sig != SIGSTOP) {
+        struct rlimit none = { 0, 0 }; setrlimit(RLIMIT_CORE, &none);  /* the guard's own core dump would be noise */
+        handle(sig, SIG_DFL);
+        sigset_t set; sigemptyset(&set); sigaddset(&set, sig); sigprocmask(SIG_UNBLOCK, &set, NULL);
+    }
+    kill(getpid(), sig);
+    _exit(128 + sig);
+}
+/* The guard is a fork, not an exec, so close-on-exec does not apply to it: every inherited descriptor, above all the
+ * queue's flock descriptors, must be closed here or a killed Smart Build would leave its slot and project locked. */
+static void close_inherited(int keep) {
+    int found[4096], n = 0; bool listed = false;
+    DIR *d = opendir("/dev/fd");
+    if (d) {
+        struct dirent *e; listed = true;
+        while ((e = readdir(d))) {
+            int fd = atoi(e->d_name);
+            if (fd <= 2 || fd == keep || fd == dirfd(d)) continue;
+            if (n == (int)COUNT(found)) { listed = false; break; }
+            found[n++] = fd;
+        }
+        closedir(d);
+    }
+    if (listed) { for (int i = 0; i < n; i++) close(found[i]); return; }
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 1 << 20) max = 1 << 20;
+    for (int fd = 3; fd < max; fd++) if (fd != keep) close(fd);
+}
+
+static void guard_main(int watch, double grace, char **argv, const sigset_t *mask) {
+    close_inherited(watch);
+    wake[0] = wake[1] = -1;
+    memset((void *)got, 0, sizeof got);
+    if (!open_wake()) _exit(126);
+    /* Handlers, not SIG_IGN: exec resets a handler to the default in the command but would keep SIG_IGN. */
+    for (size_t i = 0; i < COUNT(SURVIVE); i++) if (!is_ignored(SURVIVE[i])) handle(SURVIVE[i], on_guard);
+    handle(SIGCHLD, on_child);
+    handle(SIGCONT, SIG_DFL);
+    sigprocmask(SIG_SETMASK, mask, NULL);
+    char go; ssize_t n;
+    do n = read(watch, &go, 1); while (n < 0 && errno == EINTR);
+    if (n != 1 || go != 'g') _exit(1);  /* Smart Build died before the command started */
+    for (int i = 0; i < 4; i++) if (got[SURVIVE[i]]) _exit(128 + SURVIVE[i]);
+
+    pid_t pid = fork();
+    if (pid < 0) { dprintf(2, "smart-build: cannot start the command: %s\n", strerror(errno)); _exit(126); }
+    if (pid == 0) {
+        handle(SIGPIPE, SIG_DFL);
+        handle(SIGXFSZ, SIG_DFL);
+        close(watch);
+        execvp(argv[0], argv);
+        if (errno == ENOENT) { dprintf(2, "smart-build: command not found: %s\n", argv[0]); _exit(127); }
+        dprintf(2, "smart-build: cannot run %s: %s\n", argv[0], strerror(errno));
+        _exit(126);
+    }
+    int status = 0;
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        struct pollfd fds[2] = { { watch, POLLIN, 0 }, { wake[0], POLLIN, 0 } };
+        if (poll(fds, 2, -1) < 0) continue;
+        if (fds[1].revents) drain_wake();
+        if (fds[0].revents && read(watch, &go, 1) == 0) {  /* Smart Build is gone: nobody waits for our status */
+            stop_group(grace, false);
+            killpg(getpgrp(), SIGKILL);
+            _exit(1);
+        }
+    }
+    if (got[SIGINT] || got[SIGQUIT] || got[SIGTERM] || got[SIGHUP]) stop_group(grace, true);
+    if (WIFSIGNALED(status)) die_like(WTERMSIG(status));
+    if (got[SIGINT] && WEXITSTATUS(status) == 128 + SIGINT) die_like(SIGINT);  /* it caught Ctrl-C and exited 130 */
+    _exit(WEXITSTATUS(status));
+}
+
+/* ---- running the command ---- */
+static char **args; static size_t arg_count, arg_cap;
+void sb_arg(ClackString s) {
+    if (arg_count + 2 > arg_cap) {
+        arg_cap = arg_cap ? arg_cap * 2 : 32;
+        args = realloc(args, arg_cap * sizeof *args);
+        if (!args) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    }
+    args[arg_count++] = cstr(s); args[arg_count] = NULL;
+}
+void sb_setenv(ClackString name, ClackString value, bool overwrite) { char *n = cstr(name), *v = cstr(value); setenv(n, v, overwrite); free(n); free(v); }
+
+static struct { int64_t exit_code, signal, child_signal; bool timed_out; double duration; } outcome;
+int64_t sb_out_exit(void) { return outcome.exit_code; }
+int64_t sb_out_signal(void) { return outcome.signal; }
+int64_t sb_out_child_signal(void) { return outcome.child_signal; }
+bool sb_out_timed_out(void) { return outcome.timed_out; }
+double sb_out_duration(void) { return outcome.duration; }
+
+static bool group_alive(pid_t g) { return killpg(g, 0) == 0 || errno != ESRCH; }
+static bool foreground_is(int tty, pid_t g) { return tcgetpgrp(tty) == g; }
+static void set_foreground(int tty, pid_t g) {
+    struct sigaction ignore, before; memset(&ignore, 0, sizeof ignore); ignore.sa_handler = SIG_IGN;
+    sigaction(SIGTTOU, &ignore, &before); (void)tcsetpgrp(tty, g); sigaction(SIGTTOU, &before, NULL);
+}
+/* stdin, when the command should own the terminal: ours is the foreground job, stdout is the same terminal, and
+ * Ctrl-C is not ignored (as it is for `&` in a script). */
+static int controlling_tty(void) {
+    char in[256], out[256];
+    if (is_ignored(SIGINT) || !isatty(0) || !isatty(1) || tcgetpgrp(0) != getpgrp()) return -1;
+    if (ttyname_r(0, in, sizeof in) != 0 || ttyname_r(1, out, sizeof out) != 0 || strcmp(in, out) != 0) return -1;
+    return 0;
+}
+static void begin_stop(pid_t group, int sig) { killpg(group, sig); if (sig != SIGHUP) killpg(group, SIGCONT); }
+
+/* Runs the pushed arguments in cwd. timeout < 0 is none; empty log paths mean the command keeps our streams. */
+bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, ClackString err_log) {
+    double started = sb_mono();
+    memset(&outcome, 0, sizeof outcome);
+    bool logged = out_log.len > 0;
+    int tty = logged ? -1 : controlling_tty();
+    int logs[2] = { -1, -1 }, pipes[2][2] = { { -1, -1 }, { -1, -1 } }, watch[2];
+    char *dir = cstr(cwd);
+    if (logged) for (int i = 0; i < 2; i++) {
+        char *p = cstr(i ? err_log : out_log);
+        logs[i] = open(p, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (logs[i] < 0 || pipe(pipes[i]) != 0) {
+            fprintf(stderr, "smart-build: cannot open the shared output %s: %s\n", p, strerror(errno));
+            free(p); free(dir); outcome.exit_code = 126; return false;
+        }
+        free(p);
+    }
+    if (pipe(watch) != 0 || (wake[0] < 0 && !open_wake())) {
+        fprintf(stderr, "smart-build: cannot start the command guard: %s\n", strerror(errno));
+        free(dir); outcome.exit_code = 126; return false;
+    }
+    fcntl(watch[1], F_SETFD, FD_CLOEXEC);
+    sb_catch_signals();
+    handle(SIGCHLD, on_child);
+    fflush(NULL);
+
+    /* Blocked across the fork, so a stop signal sent to the new group is never lost before the guard can take it. */
+    sigset_t all, mask; sigfillset(&all); sigprocmask(SIG_BLOCK, &all, &mask);
+    pid_t group = fork();
+    if (group == 0) {
+        setpgid(0, 0);
+        if (logged) {
+            int null = open("/dev/null", O_RDONLY);
+            if (null < 0 || dup2(null, 0) < 0 || dup2(pipes[0][1], 1) < 0 || dup2(pipes[1][1], 2) < 0) _exit(126);
+        }
+        if (chdir(dir) != 0) { dprintf(2, "smart-build: cannot start the command guard: %s\n", strerror(errno)); _exit(126); }
+        guard_main(watch[0], grace, args, &mask);
+        _exit(1);
+    }
+    int fork_error = errno;
+    sigprocmask(SIG_SETMASK, &mask, NULL);
+    free(dir);
+    close(watch[0]);
+    if (group < 0) {
+        close(watch[1]);
+        fprintf(stderr, "smart-build: cannot start the command guard: %s\n", strerror(fork_error));
+        outcome.exit_code = 126; return false;
+    }
+    setpgid(group, group);  /* closes the race with the child's own setpgid */
+    if (logged) for (int i = 0; i < 2; i++) close(pipes[i][1]);
+    if (tty >= 0 && foreground_is(tty, getpgrp())) set_foreground(tty, group);
+    if (tty >= 0) handle(SIGCONT, on_continue);
+    (void)!write(watch[1], "g", 1);  /* the command starts only now, once the terminal is its own */
+
+    bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true };
+    double kill_at = 0, drain_until = 0;
+    int status = 0;
+    for (;;) {
+        double now = sb_mono();
+        if (!exited) {
+            if (first_signal && !stopping) { stopping = true; kill_at = now + grace; begin_stop(group, first_signal); }
+            if (timeout >= 0 && !stopping && now - started >= timeout) {
+                outcome.timed_out = true; stopping = true; kill_at = now + grace;
+                fprintf(stderr, "smart-build: timed out after %gs; stopping the command\n", timeout);
+                begin_stop(group, SIGTERM);
+            }
+            if (stopping && !killed && now >= kill_at) { killed = true; if (group_alive(group)) killpg(group, SIGKILL); }
+            if (continued) { continued = 0; if (tty >= 0 && foreground_is(tty, getpgrp())) set_foreground(tty, group); }
+            pid_t done = waitpid(group, &status, WUNTRACED | WNOHANG);
+            if (done < 0 && errno == ECHILD) {
+                fputs("smart-build: lost track of the command (already reaped); its exit status is unknown\n", stderr);
+                status = 1 << 8; exited = true;
+            } else if (done == group && WIFSTOPPED(status)) {
+                if (tty < 0) {
+                    if (WSTOPSIG(status) == SIGTTIN || WSTOPSIG(status) == SIGTTOU)
+                        fputs("smart-build: the command stopped because it wants the terminal, which it does not own here "
+                              "(output piped or run in the background); Ctrl-C to stop it\n", stderr);
+                } else {  /* Ctrl-Z: stop our whole job, as a shell expects, and resume together */
+                    if (foreground_is(tty, group)) set_foreground(tty, getpgrp());
+                    killpg(getpgrp(), SIGTSTP);
+                    if (foreground_is(tty, getpgrp())) set_foreground(tty, group);
+                    killpg(group, SIGCONT);
+                }
+                continue;
+            } else if (done == group) exited = true;
+            if (exited) drain_until = sb_mono() + 5;
+        }
+        if (exited && !open_out[0] && !open_out[1]) break;
+        if (exited && sb_mono() >= drain_until) break;
+        double wait = exited ? drain_until - now : -1;
+        if (!exited && timeout >= 0 && !stopping) wait = started + timeout - now;
+        if (!exited && stopping && !killed) wait = kill_at - now;
+        int ms = wait < 0 ? -1 : wait > 3600 ? 3600000 : (int)(wait * 1000) + 1;
+        struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { open_out[0] ? pipes[0][0] : -1, POLLIN, 0 }, { open_out[1] ? pipes[1][0] : -1, POLLIN, 0 } };
+        if (poll(fds, 3, ms) <= 0) continue;
+        if (fds[0].revents) drain_wake();
+        for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
+            char buf[65536]; ssize_t n = read(pipes[i][0], buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { open_out[i] = false; continue; }
+            if (sink_ok[i]) sink_ok[i] = write_all(i + 1, buf, (size_t)n);
+            (void)write_all(logs[i], buf, (size_t)n);
+        }
+    }
+    if (tty >= 0) {
+        handle(SIGCONT, SIG_DFL);
+        pid_t current = tcgetpgrp(tty);  /* macOS clears the foreground group when that group dies */
+        if (current != getpgrp() && (current <= 0 || current == group || !group_alive(current))) set_foreground(tty, getpgrp());
+    }
+    if (stopping) {  /* what the command left in its group goes too, within the same grace period */
+        double end = sb_mono() + grace;
+        while (group_alive(group) && sb_mono() < end) pause_ms(20);
+        if (group_alive(group)) killpg(group, SIGKILL);
+    }
+    if (logged) for (int i = 0; i < 2; i++) { close(pipes[i][0]); close(logs[i]); }
+    close(watch[1]);
+    outcome.duration = sb_mono() - started;
+    outcome.child_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    outcome.exit_code = outcome.child_signal ? 128 + outcome.child_signal : WEXITSTATUS(status);
+    if (outcome.timed_out) outcome.exit_code = 124;
+    else if (first_signal) { outcome.signal = first_signal; outcome.exit_code = 128 + first_signal; }
+    return true;
+}
+
+/* A JSON string literal byte-identical to Python's json.dumps, so shared-build keys match those of 0.4 and earlier. */
+ClackString sb_json_ascii(ClackString s) {
+    char *out = malloc(s.len * 6 + 3); size_t n = 0;
+    if (!out) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    out[n++] = '"';
+    for (size_t i = 0; i < s.len;) {
+        unsigned char c = (unsigned char)s.data[i];
+        const char *plain = strchr("\"\\\n\r\t\f\b", c);
+        if (c && plain) { out[n++] = '\\'; out[n++] = "\"\\nrtfb"[plain - "\"\\\n\r\t\f\b"]; i++; continue; }
+        if (c >= 0x20 && c < 0x7f) { out[n++] = (char)c; i++; continue; }
+        uint32_t cp = 0; int len = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+        bool ok = len > 0 && i + (size_t)len <= s.len;
+        if (ok) {
+            cp = len == 1 ? c : c & (0xffu >> (len + 1));
+            for (int k = 1; k < len; k++) { unsigned char d = (unsigned char)s.data[i + (size_t)k]; if ((d & 0xc0) != 0x80) ok = false; cp = cp << 6 | (d & 0x3f); }
+            if ((len == 3 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff))) ok = false;
+        }
+        if (!ok) { cp = 0xdc00u + c; len = 1; }  /* Python's surrogateescape for bytes that are not UTF-8 */
+        if (cp >= 0x10000) { cp -= 0x10000; n += (size_t)sprintf(out + n, "\\u%04x\\u%04x", 0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); }
+        else n += (size_t)sprintf(out + n, "\\u%04x", cp);
+        i += (size_t)len;
+    }
+    out[n++] = '"';
+    ClackString result = clack_str_from_len(out, n);
+    free(out);
+    return result;
+}
+
+/* ---- small text helpers the queue needs ---- */
+bool sb_before(ClackString a, ClackString b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.data, b.data, n) : 0;
+    return c < 0 || (c == 0 && a.len < b.len);
+}
+ClackString sb_fixed(double value, int64_t places) { char b[64]; int n = snprintf(b, sizeof b, "%.*f", (int)places, value); return clack_str_from_len(b, (size_t)n); }
+ClackString sb_general(double value) { char b[64]; int n = snprintf(b, sizeof b, "%g", value); return clack_str_from_len(b, (size_t)n); }
+
+/* ---- updates: this program's own path, and a check that outlives the command ---- */
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+ClackString sb_self_path(void) {
+    char raw[PATH_MAX], real[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t size = sizeof raw;
+    if (_NSGetExecutablePath(raw, &size) != 0) return clack_str_from_len("", 0);
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof raw - 1);
+    if (n <= 0) return clack_str_from_len("", 0);
+    raw[n] = '\0';
+#endif
+    if (!realpath(raw, real)) return clack_str_from_len("", 0);
+    return clack_str_from_len(real, strlen(real));
+}
+/* Starts `path word` in its own session at low priority with no terminal and no inherited files. Never waited for. */
+void sb_detach(ClackString path, ClackString word) {
+    char *p = cstr(path), *w = cstr(word), *argv[] = { p, w, NULL };
+    pid_t first = fork();
+    if (first == 0) {
+        setsid();
+        if (fork() != 0) _exit(0);
+        close_inherited(-1);
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0) _exit(1);
+        dup2(null, 0); dup2(null, 1); dup2(null, 2);
+        if (null > 2) close(null);
+        (void)!nice(10);
+        setenv("SMART_BUILD_NO_UPDATE_CHECK", "1", 1);  /* nothing it starts checks again */
+        execv(p, argv);
+        _exit(1);
+    }
+    if (first > 0) while (waitpid(first, NULL, 0) < 0 && errno == EINTR) {}
+    free(p); free(w);
+}
+/* Runs /bin/sh on a script with stdin closed. log "" keeps our output; otherwise it is appended there. */
+int64_t sb_run_script(ClackString script, ClackString log) {
+    char *s = cstr(script), *l = cstr(log);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, 0);
+        if (*l) {
+            int fd = open(l, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+            if (fd < 0) _exit(126);
+            dup2(fd, 1); dup2(fd, 2);
+        }
+        close_inherited(-1);
+        execl("/bin/sh", "sh", s, (char *)NULL);
+        _exit(127);
+    }
+    int status = 1 << 8;
+    if (pid > 0) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    free(s); free(l);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+}
+bool sb_rename(ClackString from, ClackString to) {
+    char *a = cstr(from), *b = cstr(to);
+    bool ok = rename(a, b) == 0;
+    if (!ok) set_error(errno);
+    free(a); free(b);
+    return ok;
+}
+/* Keeps a log to its newest `limit` bytes. */
+void sb_trim(ClackString path, int64_t limit) {
+    char *p = cstr(path), *tail = malloc((size_t)limit);
+    int fd = open(p, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    struct stat s;
+    if (tail && fd >= 0 && fstat(fd, &s) == 0 && s.st_size > limit) {
+        ssize_t n = pread(fd, tail, (size_t)limit, s.st_size - limit);
+        if (n > 0 && ftruncate(fd, 0) == 0) (void)!pwrite(fd, tail, (size_t)n, 0);
+    }
+    if (fd >= 0) close(fd);
+    free(tail); free(p);
+}
+/* At most `width` characters, never half of one; a shortened text ends in an ellipsis. */
+ClackString sb_clip(ClackString s, int64_t width) {
+    size_t i = 0, cut = 0; int64_t seen = 0;
+    while (i < s.len) {
+        if (seen == width - 1) cut = i;
+        if (seen == width) {
+            char *out = malloc(cut + 3);
+            if (!out) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+            memcpy(out, s.data, cut); memcpy(out + cut, "\xe2\x80\xa6", 3);
+            ClackString r = clack_str_from_len(out, cut + 3);
+            free(out);
+            return r;
+        }
+        do i++; while (i < s.len && ((unsigned char)s.data[i] & 0xc0) == 0x80);
+        seen++;
+    }
+    return clack_str_from_len(s.data, s.len);
+}
