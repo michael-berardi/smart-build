@@ -265,12 +265,14 @@ class State(Harness):
         command, release = self.gate()
         holder = self.start("-q", "--", *command)
         self.wait_for(lambda: self.tickets(), what="the holder")
-        (self.state / "sequence").write_text("1 damaged")
-        waiter = self.start("-q", "--", "true")
-        self.wait_for(lambda: len(self.tickets()) == 2, what="the waiter")
-        self.assertEqual([int(t.id[:20]) for t in self.tickets()], [101, 102])
+        waiters = []
+        for text in (b"1 damaged", b"1\0damaged", b"1\n", b"", b"-5", b"9" * 40):
+            (self.state / "sequence").write_bytes(text)
+            waiters.append(self.start("-q", "--", "true"))
+            self.wait_for(lambda: len(self.tickets()) == 1 + len(waiters), what="the waiter")
+        self.assertEqual([int(t.id[:20]) for t in self.tickets()], list(range(101, 108)))
         release.touch()
-        self.assertEqual((holder.wait(30), waiter.wait(30)), (0, 0))
+        self.assertEqual([p.wait(30) for p in (holder, *waiters)], [0] * 7)
 
     def test_a_lost_counter_and_a_foreign_ticket(self) -> None:
         self.run_cli("-q", "--", "true")

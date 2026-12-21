@@ -5,7 +5,8 @@
 Smart Build is now one native program written in [Clack](https://github.com/michael-berardi/clack). Python is no
 longer needed. Commands, options, exit statuses, output, the state folder and the queue protocol are unchanged, so
 0.x and 1.0 copies on one machine take turns in the same queue. (One exception, which 0.x copies on different Python
-versions have among themselves: a project folder named with a letter that is newer than that Python's Unicode tables.)
+versions have among themselves: a project folder or `--project` name with a letter that is newer than that Python's
+Unicode tables.)
 
 ### Changed
 - The installer downloads a signed macOS program (Apple silicon and Intel, macOS 13+) or a static Linux program
@@ -26,7 +27,7 @@ versions have among themselves: a project folder named with a letter that is new
 - Shared output that cannot be written, because the disk is full, is reported, still reaches the build's own caller
   complete, and is never passed off as the whole result to the others. Shared output still in use is no longer removed
   after an hour without a change.
-- A damaged sequence counter lets no new build pass one that waits.
+- A damaged or reset sequence counter lets no new build pass one that waits.
 - With standard input, output or error closed by the caller, their numbers no longer go to lock files.
 - Two installs of the same folder at once wait for each other.
 - A failed or interrupted install or upgrade puts the earlier version back and leaves no files behind. `smart-build

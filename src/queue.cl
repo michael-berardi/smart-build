@@ -163,23 +163,32 @@ pub fn prune_runs(state: String) {
 
 fn save(l: &mut Lease) -> bool { os::write_private(format!("{}/tickets/{}.json", l.state, l.ticket.id), tickets::encode(&l.ticket)) }
 
-/// The next arrival number. A lost counter resumes after the newest live ticket, so nobody sorts ahead of a waiter.
+/// The highest arrival number among the tickets there are, also abandoned ones: those only make it higher.
+fn newest(state: String) -> i64 {
+    let mut top: i64 = 0;
+    let listed = std::fs::read_dir(format!("{}/tickets", state));
+    if listed.is_err() { return top; }
+    let names = listed.unwrap();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = std::path::file_name(names[i].clone());
+        let dot = name.find(".");
+        if dot > 20 && name.starts_with("00") && tickets::valid_id(name.slice(0, dot as usize)) {
+            let n: i64 = name.slice(0, 20).parse_i64().unwrap_or(0);
+            if n > top { top = n; }
+        }
+        i = i + 1;
+    }
+    top
+}
+
+/// The next arrival number. A lost, damaged or reset counter resumes after the newest ticket, so nobody sorts ahead of a waiter.
 fn next_id(state: String) -> String {
     let fd = os::seq_open(format!("{}/sequence", state));
     if fd < 0 { return ""; }
     let mut current = os::seq_read(fd);
-    if current < 0 {
-        current = 0;
-        let alive = tickets::live(state);
-        let mut i: usize = 0;
-        while i < alive.len() {
-            if tickets::valid_id(alive[i].id.clone()) {
-                let n: i64 = alive[i].id.slice(0, 20).parse_i64().unwrap_or(0);
-                if n > current { current = n; }
-            }
-            i = i + 1;
-        }
-    }
+    let top = newest(state);
+    if current < top { current = top; }
     if !os::seq_write_close(fd, current + 1) { return ""; }
     let digits = format!("{}", current + 1);
     format!("{}{}-{}-{}", "00000000000000000000".slice(0, 20 - digits.len()), digits, os::pid(), os::random_hex())
