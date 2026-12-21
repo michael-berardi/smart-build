@@ -1,33 +1,38 @@
 #!/bin/sh
-# Installer tests for Smart Build. Builds the release, serves it from a local folder, then checks:
-#   macOS: install into a temp HOME, version, re-run upgrade, corrupted wheel refused, missing prerequisite named
-#   Linux: the same inside ubuntu:24.04 (Docker, --rm), plus the repo's own test suite
-#   Windows script: install.ps1 under PowerShell 7 (mcr.microsoft.com/powershell on Linux) prints the WSL
-#     route and exits non-zero (Smart Build has no native Windows build); PSScriptAnalyzer when it installs.
-# Needs python3, curl and docker; uses shellcheck when available. Usage: scripts/test-install.sh
+# Installer tests for Smart Build. Serves the release assets from a local folder, then checks:
+#   macOS: install into a temp HOME, re-run, rollback, odd paths, foreign launchers, corrupted and wrong downloads
+#   macOS: the published 0.4.0 (Python) updates itself to this release, rolls back, and updates again
+#   Linux: install on Debian (curl) and Alpine (wget only), arm64 and x86_64; on Debian also the behaviour suite
+#   Windows script: install.ps1 under PowerShell 7 (Linux container) prints the WSL route and fails; it installs nothing
+# Needs python3 (3.10+, for the server, the suite and 0.4.0), curl, docker and network access; uses shellcheck when available.
+# Usage: scripts/test-install.sh [release-dir]   (default dist/release, as built by scripts/build-release.sh)
 # Environment: SMART_BUILD_TEST_PORT (default 18473) for the local release server.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+RELEASE="${1:-dist/release}"
 PORT="${SMART_BUILD_TEST_PORT:-18473}"
 BASE_GOOD="http://127.0.0.1:$PORT/good"
 BASE_BAD="http://127.0.0.1:$PORT/bad"
+OLD=0.4.0
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'test-install: %s\n' "$*" >&2; exit 1; }
+has() { case "$1" in *"$2"*) ;; *) fail "$3: $1" ;; esac; }
 
-command -v python3 >/dev/null 2>&1 || fail "needs python3"
-command -v curl >/dev/null 2>&1 || fail "needs curl"
-command -v docker >/dev/null 2>&1 || fail "needs docker (the Linux and PowerShell tests run in containers)"
+for t in python3 curl docker; do command -v "$t" >/dev/null 2>&1 || fail "needs $t"; done
+[ -f "$RELEASE/SHA256SUMS" ] || fail "no release in $RELEASE; build it with scripts/build-release.sh"
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/install.sh scripts/build-release.sh || fail "shellcheck reported problems"
+  shellcheck scripts/*.sh || fail "shellcheck reported problems"
 else
   say "shellcheck not found; skipping lint"
 fi
-
-scripts/build-release.sh "$ROOT/dist/release"
+(cd "$RELEASE" && shasum -a 256 -c SHA256SUMS >/dev/null) || fail "the release does not match its SHA256SUMS"
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' clack.toml)
+unset SMART_BUILD_HOME SMART_BUILD_BIN_DIR SMART_BUILD_VERSION SMART_BUILD_STATE_DIR SMART_BUILD_TICKET
 
 # The workspace lives under dist/ (gitignored): the Docker VM shares the checkout's path, not $TMPDIR.
+mkdir -p dist
 WORK=$(mktemp -d "$ROOT/dist/test-install.XXXXXX")
 SERVER_PID=""
 cleanup() {
@@ -41,109 +46,118 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$WORK/www/good" "$WORK/www/bad"
-cp "$ROOT/dist/release/"* "$WORK/www/good/"
-cp "$ROOT/dist/release/"* "$WORK/www/bad/"
-for f in "$WORK/www/bad/"smart_build-*.whl; do printf 'corrupted' >> "$f"; done
+mkdir -p "$WORK/www/good" "$WORK/www/bad" "$WORK/old"
+cp "$RELEASE/"* "$WORK/www/good/"
+cp "$RELEASE/"* "$WORK/www/bad/"
+for f in "$WORK/www/bad/"smart-build-*.tar.gz; do printf 'corrupted' >> "$f"; done
+python3 - "$VERSION" "$BASE_GOOD" > "$WORK/www/release" <<'RECORD'
+import json, sys
+version, base = sys.argv[1:]
+names = ("install.sh", "SHA256SUMS")
+print(json.dumps({"tag_name": "v" + version, "body": "test", "assets": [{"name": n, "browser_download_url": f"{base}/{n}"} for n in names]}))
+RECORD
 
 if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/" 2>/dev/null; then fail "port $PORT is already in use"; fi
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$WORK/www" >/dev/null 2>&1 &
 SERVER_PID=$!
 i=0
-until curl -fsS -o /dev/null "$BASE_GOOD/SHA256SUMS"; do
+until curl -fsS -o /dev/null "$BASE_GOOD/SHA256SUMS" 2>/dev/null; do
   i=$((i + 1)); [ "$i" -lt 30 ] || fail "the local release server did not start on port $PORT"
   sleep 1
 done
+install_to() { # install_to <home> [VAR=value ...]: run this checkout's installer with a private HOME
+  h="$1"; shift
+  env HOME="$h" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" "$@" /bin/sh scripts/install.sh 2>&1
+}
 
-say "== macOS: install, version, re-run upgrade"
-TH="$WORK/home-mac"; mkdir -p "$TH"
-HOME="$TH" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh
-V=$("$TH/.local/bin/smart-build" --version) || fail "the installed command does not run"
-case "$V" in smart-build\ *) ;; *) fail "unexpected version output: $V" ;; esac
-HOME="$TH" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh
-"$TH/.local/bin/smart-build" --version >/dev/null || fail "the command is broken after a re-run"
+say "== macOS: install, re-run, rollback, the kept copy goes after the first build"
+H="$WORK/home"; mkdir -p "$H"
+out=$(install_to "$H") || fail "install failed: $out"
+SB="$H/.local/bin/smart-build"; TOOL="$H/.smart-build"
+[ "$("$SB" --version)" = "smart-build $VERSION" ] || fail "the installed command does not report $VERSION"
+[ "$(lipo -archs "$TOOL/bin/smart-build")" = "x86_64 arm64" ] || fail "the macOS program is not universal"
+[ ! -e "$TOOL/bin/smart-build.previous" ] || fail "a first install kept a previous version"
+out=$(install_to "$H") || fail "re-run failed: $out"
+[ -f "$TOOL/bin/smart-build.previous" ] || fail "a re-run kept no previous version"
+out=$(HOME="$H" "$SB" update --rollback 2>&1) || fail "rollback failed: $out"
+has "$out" "restored $VERSION" "rollback restored the wrong version"
+out=$(install_to "$H") || fail "install after a rollback failed: $out"
+HOME="$H" "$SB" -q -- true || fail "a build failed"
+[ ! -e "$TOOL/bin/smart-build.previous" ] || fail "the kept copy outlived the first build"
+if out=$(HOME="$H" "$SB" update --rollback 2>&1); then fail "rollback succeeded with nothing kept: $out"; fi
+[ "$(find "$TOOL" -type f | wc -l | tr -d ' ')" = 1 ] || fail "the tool folder holds more than the program: $(find "$TOOL" -type f)"
 
-say "== macOS: home path with | & and backslash, marker shim, foreign shim left alone, 0.3.0 shim adopted"
-TH5="$WORK/home-weird"; mkdir -p "$TH5"
-WEIRD="$TH5/a|b&c\\d"
-HOME="$TH5" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh
-"$WEIRD/bin/smart-build" --version >/dev/null || fail "install under a path with | & and backslash is broken"
-"$WEIRD/tool/venv/bin/smart-build" --version >/dev/null || fail "venv script shebang is broken under a special path"
-grep -qF "# smart-build-installer-shim" "$WEIRD/bin/smart-build" || fail "the shim carries no marker"
-HOME="$TH5" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh >/dev/null \
-  || fail "re-running over our own marked shim failed"
-# 0.3.0 shim: no marker, execs into the tool home
-VREAL=$(cd "$WEIRD/tool" && pwd -P)
-printf '#!/bin/sh\nexec "%s/venv/bin/smart-build" "$@"\n' "$VREAL" > "$WEIRD/bin/smart-build"
-HOME="$TH5" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh >/dev/null
-grep -qF "# smart-build-installer-shim" "$WEIRD/bin/smart-build" || fail "a 0.3.0 shim was not adopted"
-# foreign file
+say "== macOS: a path with spaces, | & and backslash; our launcher is rewritten, a foreign one is left alone"
+W="$WORK/home-weird"; mkdir -p "$W"; WEIRD="$W/a b|c&d\\e"
+out=$(install_to "$W" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin") || fail "install under an odd path failed: $out"
+[ "$("$WEIRD/bin/smart-build" --version)" = "smart-build $VERSION" ] || fail "the launcher is broken under an odd path"
+grep -qF "# smart-build-installer-shim" "$WEIRD/bin/smart-build" || fail "the launcher carries no marker"
+printf '#!/bin/sh\nexec "%s/venv/bin/smart-build" "$@"\n' "$(cd "$WEIRD/tool" && pwd -P)" > "$WEIRD/bin/smart-build"  # as 0.3.0 wrote it
+out=$(install_to "$W" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin") || fail "install over a 0.3.0 launcher failed: $out"
+grep -qF "# smart-build-installer-shim" "$WEIRD/bin/smart-build" || fail "a 0.3.0 launcher was not adopted"
 printf '#!/bin/sh\necho mine\n' > "$WEIRD/bin/smart-build"
-out=$(HOME="$TH5" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh 2>&1) \
-  || fail "a foreign smart-build made the install fail: $out"
-case "$out" in *"Left "*"alone"*) ;; *) fail "no one-line notice for a foreign smart-build: $out" ;; esac
-[ "$("$WEIRD/bin/smart-build")" = "mine" ] || fail "a foreign smart-build was overwritten"
+out=$(install_to "$W" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD/bin") || fail "a foreign launcher made the install fail: $out"
+has "$out" "alone: it was not written by this installer" "no notice for a foreign launcher"
+[ "$("$WEIRD/bin/smart-build")" = "mine" ] || fail "a foreign launcher was overwritten"
 
-say "== macOS: corrupted wheel refused, nothing installed"
-TH2="$WORK/home-mac-bad"; mkdir -p "$TH2"
-if out=$(HOME="$TH2" SMART_BUILD_RELEASE_BASE="$BASE_BAD" /bin/sh scripts/install.sh 2>&1); then
-  fail "a corrupted wheel was accepted"
-fi
-case "$out" in *"checksum mismatch"*) ;; *) fail "wrong error for a corrupted wheel: $out" ;; esac
-[ ! -e "$TH2/.smart-build/venv" ] || fail "the corrupted install left a venv behind"
-[ ! -e "$TH2/.local/bin/smart-build" ] || fail "the corrupted install left a shim behind"
+say "== macOS: corrupted, unlisted and wrong-version downloads change nothing"
+B="$WORK/home-bad"; mkdir -p "$B"
+if out=$(install_to "$B" SMART_BUILD_RELEASE_BASE="$BASE_BAD"); then fail "a corrupted program was accepted"; fi
+has "$out" "checksum mismatch" "wrong error for a corrupted program"
+if out=$(install_to "$B" SMART_BUILD_VERSION=9.9.9); then fail "another version than the requested one was accepted"; fi
+has "$out" "not the requested 9.9.9" "wrong error for another version"
+if out=$(install_to "$B" SMART_BUILD_RELEASE_BASE="$BASE_GOOD/missing"); then fail "a missing release was accepted"; fi
+has "$out" "download failed" "wrong error for a missing release"
+[ ! -e "$B/.smart-build" ] && [ ! -e "$B/.local/bin/smart-build" ] || fail "a refused install left files behind"
 
-say "== macOS: missing python3 is named"
-FAKE="$WORK/fakebin"; mkdir -p "$FAKE"
-for t in curl shasum awk mktemp rm mkdir mv cat chmod grep sed head cut uname dirname; do
-  p=$(command -v "$t") || fail "test needs $t on PATH"
-  ln -s "$p" "$FAKE/$t"
+say "== macOS: the published $OLD updates itself to $VERSION, rolls back and updates again"
+for f in install.sh SHA256SUMS "smart_build-$OLD-py3-none-any.whl"; do
+  curl -fsSL -o "$WORK/old/$f" "https://github.com/michael-berardi/smart-build/releases/download/v$OLD/$f" || fail "cannot download $OLD"
 done
-TH3="$WORK/home-mac-nopy"; mkdir -p "$TH3"
-if out=$(HOME="$TH3" PATH="$FAKE" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh 2>&1); then
-  fail "the install succeeded without python3"
-fi
-case "$out" in *"Python 3.10"*) ;; *) fail "the missing-python error does not name Python 3.10: $out" ;; esac
+O="$WORK/home-old"; mkdir -p "$O"; OSB="$O/mybin/smart-build"; OT="$O/.smart-build"
+out=$(env HOME="$O" SMART_BUILD_BIN_DIR="$O/mybin" SMART_BUILD_RELEASE_BASE="file://$WORK/old" /bin/sh "$WORK/old/install.sh" 2>&1) || fail "installing $OLD failed: $out"
+[ "$("$OSB" --version)" = "smart-build $OLD" ] || fail "$OLD did not install"
+old_env() { env HOME="$O" XDG_CACHE_HOME="$O/cache" SMART_BUILD_UPDATE_API="http://127.0.0.1:$PORT/release" "$@"; }
+cp "$OSB" "$O/custom-launcher"  # a launcher in a place the new installer cannot know
+out=$(old_env "$OSB" update </dev/null 2>&1) || fail "$OLD could not update itself: $out"
+has "$out" "smart-build $VERSION is installed" "$OLD did not report the new version"
+for launcher in "$O/custom-launcher" "$OSB" "$O/.local/bin/smart-build"; do
+  [ "$("$launcher" --version)" = "smart-build $VERSION" ] || fail "$launcher does not lead to $VERSION"
+done
+out=$(old_env "$OSB" update --rollback 2>&1) || fail "rolling back to $OLD failed: $out"
+has "$out" "restored $OLD" "rollback restored the wrong version"
+for launcher in "$O/custom-launcher" "$OSB" "$O/.local/bin/smart-build"; do
+  [ "$("$launcher" --version)" = "smart-build $OLD" ] || fail "$launcher does not lead back to $OLD"
+done
+old_env "$OSB" -q -- true || fail "$OLD does not build after a rollback"
+out=$(old_env "$OSB" update </dev/null 2>&1) || fail "$OLD could not update itself again: $out"
+old_env "$OSB" -q -- true || fail "$VERSION does not build after the upgrade"
+[ ! -e "$OT/venv.previous" ] || fail "the 0.x copy outlived the first build"
+[ "$("$O/custom-launcher" --version)" = "smart-build $VERSION" ] || fail "a 0.x launcher broke once the old copy was gone"
 
-say "== macOS: too-old python3 is named"
-OLD="$WORK/oldbin"; mkdir -p "$OLD"
-cat > "$OLD/python3" <<'FAKEPY'
-#!/bin/sh
-case "$2" in
-  *"[0]"*) echo 3 ;;
-  *"[1]"*) echo 9 ;;
-esac
-FAKEPY
-chmod 755 "$OLD/python3"
-TH4="$WORK/home-mac-oldpy"; mkdir -p "$TH4"
-if out=$(HOME="$TH4" PATH="$OLD:$FAKE" SMART_BUILD_RELEASE_BASE="$BASE_GOOD" /bin/sh scripts/install.sh 2>&1); then
-  fail "the install succeeded with Python 3.9"
-fi
-case "$out" in *"Python 3.10"*"found 3.9"*) ;; *) fail "the old-python error does not name the problem: $out" ;; esac
-
-say "== Linux (ubuntu:24.04 container): venv prerequisite, install, upgrade, corrupted wheel, repo suite"
-docker run --rm -v "$WORK/www:/www:ro" -v "$ROOT:/src:ro" ubuntu:24.04 sh -eu -c '
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq >/dev/null
-  apt-get install -y -qq python3 curl >/dev/null
-  # Without venv support the installer must name python3-venv and install nothing.
-  if out=$(SMART_BUILD_RELEASE_BASE=file:///www/good sh /www/good/install.sh 2>&1); then
-    echo "install succeeded without venv support" >&2; exit 1
-  fi
-  case "$out" in *python3-venv*) ;; *) echo "wrong error without venv support: $out" >&2; exit 1 ;; esac
-  apt-get install -y -qq python3-venv >/dev/null
-  SMART_BUILD_RELEASE_BASE=file:///www/good sh /www/good/install.sh
-  "$HOME/.local/bin/smart-build" --version
-  SMART_BUILD_RELEASE_BASE=file:///www/good sh /www/good/install.sh
-  "$HOME/.local/bin/smart-build" --version
-  BADHOME=$(mktemp -d)
-  if out=$(HOME="$BADHOME" SMART_BUILD_RELEASE_BASE=file:///www/bad sh /www/good/install.sh 2>&1); then
-    echo "a corrupted wheel was accepted" >&2; exit 1
-  fi
-  case "$out" in *"checksum mismatch"*) ;; *) echo "wrong checksum error: $out" >&2; exit 1 ;; esac
-  [ ! -e "$BADHOME/.smart-build/venv" ] || { echo "the corrupted install left a venv behind" >&2; exit 1; }
-  cd /src && PYTHONPATH=src python3 -B -m unittest discover -s tests
-'
+for arch in arm64 amd64; do
+  say "== Linux $arch: Alpine (wget only) and Debian (curl), then the behaviour suite on the installed program"
+  docker run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT/scripts:/scripts:ro" alpine:3 sh -euc '
+    (cd /www && busybox httpd -p 127.0.0.1:8000 2>/dev/null || { apk add -q busybox-extras >/dev/null 2>&1; httpd -p 127.0.0.1:8000 -h /www; })
+    ! command -v curl >/dev/null
+    SMART_BUILD_RELEASE_BASE=http://127.0.0.1:8000/good sh /scripts/install.sh | tail -3
+    "$HOME/.local/bin/smart-build" -q -- echo "built on Alpine"
+    if out=$("$HOME/.local/bin/smart-build" update --check 2>&1); then echo "update --check passed without curl" >&2; exit 1; fi
+    case "$out" in *curl*) ;; *) echo "the missing curl is not named: $out" >&2; exit 1 ;; esac
+  '
+  docker run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT:/src:ro" python:3.13-slim-bookworm sh -euc '
+    (apt-get update -qq && apt-get install -y -qq curl git procps) >/dev/null 2>&1
+    useradd -m tester; cp -R /src/tests /src/src /src/c /src/README.md /src/PRIVACY.md /src/docs /src/skills /src/bench /src/packaging /home/tester/
+    chown -R tester /home/tester; cd /home/tester
+    su tester -c "SMART_BUILD_RELEASE_BASE=file:///www/good sh /src/scripts/install.sh"
+    BAD=$(mktemp -d)
+    if out=$(HOME="$BAD" SMART_BUILD_RELEASE_BASE=file:///www/bad sh /src/scripts/install.sh 2>&1); then echo "a corrupted program was accepted" >&2; exit 1; fi
+    case "$out" in *"checksum mismatch"*) ;; *) echo "wrong checksum error: $out" >&2; exit 1 ;; esac
+    [ ! -e "$BAD/.smart-build" ] || { echo "the corrupted install left files behind" >&2; exit 1; }
+    su tester -c "SMART_BUILD_TEST_BIN=/home/tester/.smart-build/bin/smart-build python3 -B -W ignore -m unittest discover -s tests" 2>&1 | tail -40
+  ' | tee "$WORK/linux.log"
+  grep -q '^OK' "$WORK/linux.log" || fail "the behaviour suite failed on Linux $arch"
+done
 
 # mcr.microsoft.com/powershell publishes no arm64 Linux image (amd64 and 32-bit arm only), so the
 # PowerShell 7 tests run in a small local image: ubuntu:24.04 plus Microsoft's official tarball.
@@ -160,14 +174,14 @@ RUN apt-get update -qq && apt-get install -y -qq ca-certificates curl libicu74 >
 DOCKERFILE
 fi
 say "== install.ps1 under PowerShell 7 (Linux container): WSL route, non-zero exit"
-if out=$(docker run --rm -v "$ROOT/dist/release:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -File /rel/install.ps1 2>&1); then
+if out=$(docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -File /rel/install.ps1 2>&1); then
   fail "install.ps1 exited 0; it must explain the WSL route and exit non-zero"
 fi
 case "$out" in *WSL*) ;; *) fail "install.ps1 does not mention WSL: $out" ;; esac
 case "$out" in *install.sh*) ;; *) fail "install.ps1 does not print the WSL one-liner: $out" ;; esac
 
 say "== install.ps1 under iex: the session survives, nothing leaks"
-out=$(docker run --rm -v "$ROOT/dist/release:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
+out=$(docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
   $before = $ErrorActionPreference
   try { Invoke-Expression (Get-Content /rel/install.ps1 -Raw) } catch { Write-Host "caught: $($_.Exception.Message)" }
   if ($ErrorActionPreference -ne $before) { Write-Host "LEAK: ErrorActionPreference changed" }
@@ -178,7 +192,7 @@ case "$out" in *LEAK*) fail "install.ps1 leaked into the session: $out" ;; esac
 case "$out" in *"caught: Smart Build has no native Windows build"*) ;; *) fail "install.ps1 did not throw the expected error: $out" ;; esac
 
 say "== PSScriptAnalyzer (skipped when it does not install)"
-if ! docker run --rm -v "$ROOT/dist/release:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
+if ! docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
   try { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -ErrorAction Stop }
   catch { Write-Host "PSScriptAnalyzer unavailable; skipping"; exit 0 }
   $issues = @(Invoke-ScriptAnalyzer -Path /rel/install.ps1)

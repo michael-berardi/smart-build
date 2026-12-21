@@ -15,6 +15,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+# A suite started in the background inherits ignored signals, and Smart Build rightly keeps those ignored.
+for _signal in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP):
+    if signal.getsignal(_signal) == signal.SIG_IGN:
+        signal.signal(_signal, signal.SIG_DFL)
+
 ROOT = Path(__file__).resolve().parents[1]
 COMMAND = [os.environ.get("SMART_BUILD_TEST_BIN") or str(ROOT / ".clack-out" / "smart-build")]
 
@@ -247,9 +252,14 @@ class ProjectTests(Harness):
         (tree / ".git").rmdir()
         (tree / ".git").write_text("gitdir: /elsewhere/.git/worktrees/x\n")
         (tree / "pkg" / "deep").mkdir(parents=True)
-        keys = resolve_project(str(tree / "pkg" / "deep"), None)
-        self.assertEqual(keys.toplevel, tree)
-        self.assertIn(f"dir:{tree}", keys.keys)
+        command, release = self.gate()
+        build = self.start("--", *command, cwd=tree / "pkg" / "deep")
+        self.wait_for(lambda: any(t.state == queue.STATE_RUNNING for t in self.tickets()), what="the build")
+        self.assertEqual([t.project for t in self.tickets()], [str(tree)])
+        other = self.run_cli("--slots", "8", "--no-wait", "--", "true", cwd=tree)
+        self.assertEqual(other.returncode, 75, "two folders of one work tree built at once")
+        release.touch()
+        self.assertEqual(build.wait(timeout=30), 0)
 
     def test_different_projects_run_together(self):
         log = self.tmp / "log"
@@ -423,7 +433,7 @@ class ProcessTests(Harness):
             text=True,
             timeout=30,
         )
-        share = str(system.jobs_share(2, 1))
+        share = str(max(1, os.cpu_count() // 2))  # one of two slots
         self.assertEqual(result.stdout.split(), [share, "3", share])
 
 
