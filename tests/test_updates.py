@@ -120,6 +120,10 @@ class Updates(unittest.TestCase):
         self.assertIn("503", result.stderr)
         self.assertIn("503", self.cli("update", "--auto", "status").stdout)
 
+    def test_missing_curl_is_named(self):
+        result = self.cli("update", "--check", PATH="/nonexistent")
+        self.assertEqual((result.returncode, "curl is not installed" in result.stderr), (1, True), result.stderr)
+
     def test_verified_installer_runs_with_release_version_and_base(self):
         result = self.cli("update")
         self.assertEqual(result.returncode, 0, result.stderr)

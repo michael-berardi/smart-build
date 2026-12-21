@@ -84,6 +84,7 @@ fn get(url: String, seconds: i64) -> Result<String, String> {
     a.push("-A"); a.push("smart-build-update-check"); a.push("-H"); a.push("Accept: application/vnd.github+json, */*"); a.push("--"); a.push(url);
     let done = std::process::run_timeout("curl", a, "/", (seconds + 2) * 1000);
     if done.exit_code == 0 { return Ok(done.stdout); }
+    if done.exit_code < 0 && done.stderr.contains("No such file") { return Err("curl is not installed; install it with your package manager"); }
     let said = done.stderr.trim().split("\n");
     let why = said[0].replace("curl: ", "").trim();
     Err(if why == "" { format!("curl exited with status {}", done.exit_code) } else { os::clip(why, 160) })
