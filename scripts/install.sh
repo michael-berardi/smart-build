@@ -17,7 +17,7 @@ if [ -n "${SMART_BUILD_RELEASE_BASE:-}" ]; then BASE="$SMART_BUILD_RELEASE_BASE"
 elif [ -n "${SMART_BUILD_VERSION:-}" ]; then BASE="https://github.com/$REPO/releases/download/v${SMART_BUILD_VERSION#v}"
 else BASE="https://github.com/$REPO/releases/latest/download"; fi
 
-say() { printf '%s\n' "$*"; }
+say() { printf '%s\n' "$*" 2>/dev/null || :; }  # a reader that has gone does not stop the install
 die() { printf 'smart-build install: %s\n' "$*" >&2; exit 1; }
 
 if command -v curl >/dev/null 2>&1; then fetch() {
@@ -33,6 +33,23 @@ if command -v sha256sum >/dev/null 2>&1; then sha256() { sha256sum "$1" | cut -d
 elif command -v shasum >/dev/null 2>&1; then sha256() { shasum -a 256 "$1" | cut -d' ' -f1; }
 else die "needs sha256sum or shasum"; fi
 
+# Two installs of one home would undo each other: the second waits for the first. The lock is a link that says whose it is,
+# so that of a process that no longer runs can be taken over.
+holder() { readlink "$LOCK" 2>/dev/null; }
+lock() {
+  waited=0
+  until ln -s "$$" "$LOCK" 2>/dev/null; do
+    other=$(holder) || other=""
+    if [ -n "$other" ] && ! kill -0 "$other" 2>/dev/null; then rm -f "$LOCK"; continue; fi
+    if [ "$waited" -eq 1 ]; then
+      [ -n "$other" ] || die "cannot write to $HOME_DIR"
+      say "Waiting for another install to end (process $other)..."
+    fi
+    [ "$waited" -lt 60 ] || die "another install is running (process $other); try again when it has ended"
+    waited=$((waited + 1)); sleep 1
+  done
+}
+
 # At any moment of the switch the EXIT trap either finishes it (DONE) or puts the earlier state back. Every step is
 # noted before it is taken, and both ways may start over what they had begun.
 undo() {
@@ -43,26 +60,40 @@ undo() {
   if [ -n "$PROGRAM_CHANGED" ]; then
     if [ -f "$OLD" ] || [ -L "$OLD" ]; then mv -f "$OLD" "$PROGRAM"; else rm -f "$PROGRAM"; fi
   fi
+  if [ -d "$STALE" ]; then mv "$STALE" "$VENV.previous"; fi
   [ -z "$PROGRAM_CHANGED" ] || printf 'smart-build install: did not finish; the earlier state is back\n' >&2
 }
-# finish: everything is in place, so the earlier program becomes the one --rollback restores.
+# finish: everything is in place, so the earlier program becomes the one --rollback restores. Nothing is removed before
+# that has worked; if it does not, undo is still possible.
 finish() {
   if [ -d "$VENV_OLD" ]; then
-    rm -f "$OLD" "$PROGRAM.previous"; rm -rf "$VENV.previous" "$VENV.old"; mv "$VENV_OLD" "$VENV.previous"
-  elif [ -L "$OLD" ]; then rm -f "$OLD"
-  elif [ -f "$OLD" ]; then rm -rf "$VENV.previous"; mv -f "$OLD" "$PROGRAM.previous"; fi
+    mv "$VENV_OLD" "$VENV.previous" || return 1
+    rm -f "$PROGRAM.previous"; rm -rf "$VENV.old"
+  elif [ -f "$OLD" ] && [ ! -L "$OLD" ]; then mv -f "$OLD" "$PROGRAM.previous" || return 1; fi
+  if [ -d "$STALE" ]; then
+    chmod -R u+rwX "$STALE" 2>/dev/null
+    rm -rf "$STALE" || printf 'smart-build install: %s is no longer needed; remove it\n' "$STALE" >&2
+  fi
 }
-# leave <status>: the end of every run that got as far as a temporary folder. Nothing stops this part or stays behind.
+# leave <status>: the end of every run. Nothing stops this part or stays behind.
 leave() {
   trap '' HUP INT TERM
   set +e
-  if [ -n "$PROGRAM" ]; then
-    if [ -n "$DONE" ]; then finish; else undo; fi
-    rm -f "$STAGED" "$SHIM_NEW" "$OLD"
-    rm -rf "$VENV.new"
+  status=$1
+  if [ -n "$LOCK" ] && [ "$(holder)" = "$$" ]; then
+    if [ -n "$PROGRAM" ]; then
+      if [ -n "$DONE" ] && ! finish; then
+        printf 'smart-build install: cannot keep the earlier version for --rollback\n' >&2
+        DONE=""; status=1
+      fi
+      [ -n "$DONE" ] || undo
+      rm -f "$STAGED" "$SHIM_NEW" "$OLD"
+      rm -rf "$VENV.new"
+    fi
+    rm -f "$LOCK"
   fi
-  rm -rf "$TMP"
-  exit "$1"
+  if [ -n "$OWN_TMP" ]; then rm -rf "$TMP"; else rmdir "$TMP" 2>/dev/null; fi
+  exit "$status"
 }
 
 main() {
@@ -76,12 +107,16 @@ main() {
       esac ;;
     *) die "runs on macOS and Linux, not $(uname -s); on Windows use WSL" ;;
   esac
-  PROGRAM=""; PROGRAM_CHANGED=""; SHIM_CHANGED=""; DONE=""
-  TMP=$(mktemp -d "${TMPDIR:-/tmp}/smart-build-install.XXXXXX") || die "cannot create a temporary folder"
+  LOCK=""; PROGRAM=""; PROGRAM_CHANGED=""; SHIM_CHANGED=""; DONE=""; OWN_TMP=""
+  # The name is known before the folder exists, so there is no moment at which it could be left behind.
+  TMP="${TMPDIR:-/tmp}/smart-build-install.$$.$(date +%s)"
   trap 'leave $?' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap '' PIPE
+  mkdir -m 700 "$TMP" || die "cannot create a temporary folder"
+  OWN_TMP=1
 
   say "Downloading Smart Build..."
   fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS"
@@ -105,6 +140,10 @@ main() {
   SHIM_NEW="$SHIM.tmp.$$"
   STAGED="$HOME_DIR/bin/smart-build.new.$$"
   OLD="$HOME_DIR/bin/smart-build.old.$$"
+  STALE="$VENV.previous.old.$$"
+  LOCK="$HOME_DIR/.installing"
+  [ ! -d "$HOME_DIR/bin/smart-build" ] || die "$HOME_DIR/bin/smart-build is a folder; move it away and run this again"
+  lock
   PROGRAM="$HOME_DIR/bin/smart-build"
   # Stage on the final file system and prove the program runs here before the old one is touched.
   { cp "$TMP/smart-build" "$STAGED" && chmod 755 "$STAGED"; } || die "cannot write to $HOME_DIR/bin"
@@ -117,6 +156,11 @@ main() {
     # A second link to the old file, so there is no moment without a program at the final path.
     { [ ! -L "$PROGRAM" ] && ln "$PROGRAM" "$OLD" 2>/dev/null; } || cp -pP "$PROGRAM" "$OLD" || die "cannot keep the old version"
   fi
+  # An even earlier 0.x copy gives way first, while stopping here still changes nothing.
+  if [ -d "$VENV.previous" ] && { [ -f "$PROGRAM" ] || [ -f "$VENV/pyvenv.cfg" ]; }; then
+    mv "$VENV.previous" "$STALE" || die "cannot move $VENV.previous away; remove it and run this again"
+  fi
+  [ "$(holder)" = "$$" ] || die "another install has started; nothing was changed"
   PROGRAM_CHANGED=1
   mv -f "$STAGED" "$PROGRAM" || die "cannot move the new version into place"
   # A 0.x install is a Python venv. Its folder is kept whole, and a folder with a link takes its place so that
