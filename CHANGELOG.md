@@ -19,8 +19,8 @@ Unicode tables.)
 
 ### Fixed
 - The command line kept in tickets and the event log masks every URL password, not only the first in an argument, also
-  one without a user name or with an `@` in it, and a secret option that directly follows another one (`--auth
-  --password=...`).
+  one without a user name or with an `@` in it, and a secret option that directly follows another one
+  (`--auth --password=...`).
 - `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
   signals at once, and a reader that is only slow receives all output. The turn is given back before the reader has
   caught up, so a paused reader keeps no other build waiting.
