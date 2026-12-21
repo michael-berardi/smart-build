@@ -233,21 +233,47 @@ pub fn settle() {
     let venv = format!("{}/venv.previous", home);  // what the 0.4 installer kept
     if std::fs::is_dir(venv.clone()) { let _gone = std::fs::remove_dir_all(venv); }
 }
+/// Bring back the Python copy a 0.x install kept as venv.previous; bin/smart-build then leads to it. "" or why not.
+fn restore_venv(home: String) -> String {
+    let venv = format!("{}/venv", home);
+    let failed = format!("{}/venv.failed", home);
+    if std::fs::is_dir(failed.clone()) { let _gone = std::fs::remove_dir_all(failed.clone()); }
+    let had = std::fs::is_dir(venv.clone());  // the link folder the installer left for old launchers
+    if had && !os::rename_file(venv.clone(), failed.clone()) { return os::last_error(); }
+    let moved = os::rename_file(format!("{}/venv.previous", home), venv.clone());
+    let linked = moved && os::relink("../venv/bin/smart-build", format!("{}/bin/smart-build", home));
+    if linked {
+        if had { let _gone = std::fs::remove_dir_all(failed); }
+        return "";
+    }
+    let why = os::last_error();
+    if moved { let _back = os::rename_file(venv.clone(), format!("{}/venv.previous", home)); }
+    if had { let _back = os::rename_file(failed, venv); }
+    why
+}
+fn version_of(program: String, first: String) -> String {
+    let mut a: Vec<String> = Vec::new();
+    if first != "" { a.push("-I"); a.push(first); }
+    a.push("--version");
+    let was = std::process::run_timeout(program, a, "/", 10000);
+    if was.exit_code == 0 { was.stdout.trim().replace("smart-build ", "") } else { "" }
+}
 fn rollback() -> i32 {
     let home = installer_home();
     if home == "" { std::io::eprintln("smart-build: --rollback works only for copies installed by install.sh"); return 2; }
     let mine = format!("{}/bin/smart-build", home);
     let kept = format!("{}.previous", mine);
-    if !std::fs::is_file(kept.clone()) { std::io::eprintln("smart-build: no previous version is kept; it is removed once a new version has run"); return 2; }
-    let mut a: Vec<String> = Vec::new();
-    a.push("--version");
-    let was = std::process::run_timeout(kept.clone(), a, "/", 10000);
-    if was.exit_code != 0 { std::io::eprintln("smart-build: the previous version does not run; nothing was changed"); return 2; }
-    if !os::rename_file(kept, mine) { std::io::eprintln(format!("smart-build: {}", os::last_error())); return 2; }
+    let venv = format!("{}/venv.previous", home);
+    let native = std::fs::is_file(kept.clone());
+    if !native && !std::fs::is_dir(venv.clone()) { std::io::eprintln("smart-build: no previous version is kept; it is removed once a new version has run"); return 2; }
+    let was = if native { version_of(kept.clone(), "") } else { version_of(format!("{}/bin/python3", venv), format!("{}/bin/smart-build", venv)) };
+    if was == "" { std::io::eprintln("smart-build: the previous version does not run; nothing was changed"); return 2; }
+    let why = if !native { restore_venv(home) } else if os::rename_file(kept, mine) { "" } else { os::last_error() };
+    if why != "" { std::io::eprintln(format!("smart-build: {}", why)); return 2; }
     let mut s = load();
     s.skipped = cli::version();  // neither offer nor auto-install the version just rolled back
     let _kept = store(&s);
-    println!("smart-build: restored {}", was.stdout.trim().replace("smart-build ", ""));
+    println!("smart-build: restored {}", was);
     0
 }
 

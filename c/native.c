@@ -713,6 +713,19 @@ bool sb_rename(ClackString from, ClackString to) {
     free(a); free(b);
     return ok;
 }
+/* Puts a symlink to `target` at `path`, replacing whatever file is there in one step. */
+bool sb_relink(ClackString target, ClackString path) {
+    char *t = cstr(target), *p = cstr(path), staged[PATH_MAX];
+    bool ok = snprintf(staged, sizeof staged, "%s.link.%ld", p, (long)getpid()) < (int)sizeof staged;
+    if (!ok) set_error(ENAMETOOLONG);
+    else {
+        (void)unlink(staged);
+        ok = symlink(t, staged) == 0 && rename(staged, p) == 0;
+        if (!ok) { set_error(errno); (void)unlink(staged); }
+    }
+    free(t); free(p);
+    return ok;
+}
 /* Keeps a log to its newest `limit` bytes. */
 void sb_trim(ClackString path, int64_t limit) {
     char *p = cstr(path), *tail = malloc((size_t)limit);

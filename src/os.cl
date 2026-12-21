@@ -46,6 +46,7 @@ extern "C" {
     #[axiom] pub fn sb_detach(path: String, word: String);
     #[axiom] pub fn sb_run_script(script: String, log: String) -> i64;
     #[axiom] pub fn sb_rename(from: String, to: String) -> bool;
+    #[axiom] pub fn sb_relink(target: String, path: String) -> bool;
     #[axiom] pub fn sb_trim(path: String, limit: i64);
     #[axiom] pub fn sb_clip(text: String, width: i64) -> String;
 }
@@ -94,6 +95,7 @@ pub fn self_path() -> String { unsafe { sb_self_path() } }
 pub fn detach(path: String, word: String) { unsafe { sb_detach(path, word); } }
 pub fn run_script(script: String, log: String) -> i64 { unsafe { sb_run_script(script, log) } }
 pub fn rename_file(from: String, to: String) -> bool { unsafe { sb_rename(from, to) } }
+pub fn relink(target: String, path: String) -> bool { unsafe { sb_relink(target, path) } }
 pub fn trim_file(path: String, limit: i64) { unsafe { sb_trim(path, limit); } }
 pub fn clip(text: String, width: i64) -> String { unsafe { sb_clip(text, width) } }
 pub fn general(value: f64) -> String { unsafe { sb_general(value) } }

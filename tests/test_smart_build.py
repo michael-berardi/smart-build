@@ -1,7 +1,8 @@
-"""End-to-end tests: real processes, real locks, a private state directory per test."""
+"""End-to-end tests of the built binary: real processes, real locks, a private state directory per test."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shlex
@@ -12,17 +13,49 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
-from smart_build import queue, system  # noqa: E402
-from smart_build.queue import Lease, QueueError, resolve_project  # noqa: E402
+COMMAND = [os.environ.get("SMART_BUILD_TEST_BIN") or str(ROOT / ".clack-out" / "smart-build")]
 
 
-# The command under test: SMART_BUILD_TEST_BIN names a built binary, otherwise the Python reference runs.
-BINARY = os.environ.get("SMART_BUILD_TEST_BIN", "")
-COMMAND = [BINARY] if BINARY else [sys.executable, "-m", "smart_build"]
+class queue:  # noqa: N801 - the on-disk queue, read the way any other process may
+    STATE_PROJECT, STATE_QUEUED, STATE_RUNNING, STATE_FOLLOWING = "waiting-project", "queued", "running", "following"
+
+    @staticmethod
+    def try_lock(path: Path) -> int | None:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+
+    @staticmethod
+    def is_locked(path: Path) -> bool:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        return False
+
+    @classmethod
+    def live_tickets(cls, state: Path) -> list[SimpleNamespace]:
+        found = []
+        for record in sorted((state / "tickets").glob("[0-9]*.json")):
+            if cls.is_locked(record.with_suffix(".lock")):
+                try:
+                    found.append(SimpleNamespace(**json.loads(record.read_text())))
+                except (OSError, ValueError):
+                    continue
+        return found
 
 
 class Harness(unittest.TestCase):
@@ -45,7 +78,7 @@ class Harness(unittest.TestCase):
 
     def env(self, **extra: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SMART_BUILD")}
-        env.update(PYTHONPATH=str(ROOT / "src"), SMART_BUILD_STATE_DIR=str(self.state), SMART_BUILD_MEMORY_FLOOR="0")
+        env.update(SMART_BUILD_STATE_DIR=str(self.state), SMART_BUILD_MEMORY_FLOOR="0")
         env.update(extra)
         return env
 
@@ -87,7 +120,7 @@ class Harness(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"timed out waiting for {what}")
 
-    def tickets(self) -> list[queue.Ticket]:
+    def tickets(self) -> list[SimpleNamespace]:
         return queue.live_tickets(self.state) if self.state.exists() else []
 
     @staticmethod
@@ -533,63 +566,107 @@ class CoalesceTests(Harness):
 
 class LeaseTests(Harness):
     def test_memory_gate_holds_only_while_another_build_runs(self):
-        state = queue.prepare_state_dir(self.state)
-        first = Lease(state=state, keys=resolve_project(str(self.project("a")), None), command=["a"], slots=4,
-                      memory_floor=10, memory_probe=lambda: 1)
-        first.acquire()  # nothing else running: never held
-        second = Lease(state=state, keys=resolve_project(str(self.project("b")), None), command=["b"], slots=4,
-                       memory_floor=10, memory_probe=lambda: 1, max_wait=0.3)
-        with self.assertRaises(queue.WaitTimeout):
-            second.acquire()
-        second.release()
-        first.release()
+        command, release = self.gate()
+        first = self.start("--memory-floor", "900T", "--slots", "4", "--", *command, cwd=self.project("a"))
+        self.wait_for(lambda: any(t.state == queue.STATE_RUNNING for t in self.tickets()), what="the first build")  # never held alone
+        held = self.run_cli("--memory-floor", "900T", "--slots", "4", "--max-wait", "500ms", "--", "true", cwd=self.project("b"))
+        self.assertEqual(held.returncode, 75)
+        self.assertIn("memory low", held.stderr)
+        self.assertEqual(self.run_cli("--memory-floor", "0", "--slots", "4", "--", "true", cwd=self.project("b")).returncode, 0)
+        release.touch()
+        self.assertEqual(first.wait(timeout=30), 0)
 
     def test_a_failed_wait_releases_everything(self):
-        state = queue.prepare_state_dir(self.state)
-        holder = Lease(state=state, keys=resolve_project(str(self.project("a")), None), command=["a"], slots=1)
-        holder.acquire()
-        keys = resolve_project(str(self.project("b")), None)
-        waiter = Lease(state=state, keys=keys, command=["b"], slots=1, max_wait=0.2)
-        with self.assertRaises(queue.WaitTimeout):
-            waiter.acquire()
-        self.assertEqual([t.id for t in queue.live_tickets(state)], [holder.ticket.id])
-        fd = queue.try_lock(state / "projects" / queue.project_lock_name(keys.keys[0]))
-        self.assertIsNotNone(fd)  # the waiter's project lock was released
-        queue.unlock(fd)
-        holder.release()
+        command, release = self.gate()
+        holder = self.start("--slots", "1", "--", *command, cwd=self.project("a"))
+        self.wait_for(lambda: any(t.state == queue.STATE_RUNNING for t in self.tickets()), what="the holder")
+        waiter = self.run_cli("--slots", "1", "--max-wait", "200ms", "--", "true", cwd=self.project("b"))
+        self.assertEqual(waiter.returncode, 75)
+        self.assertEqual([t.pid for t in self.tickets()], [holder.pid])
+        # The waiter's project lock was released: the same project can build at once in a second slot.
+        self.assertEqual(self.run_cli("--slots", "2", "--max-wait", "2", "--", "true", cwd=self.project("b")).returncode, 0)
+        release.touch()
+        self.assertEqual(holder.wait(timeout=30), 0)
 
     def test_state_directory_writable_by_others_is_refused(self):
-        self.state.mkdir(mode=0o777)
+        self.state.mkdir()
         os.chmod(self.state, 0o777)
-        with self.assertRaises(QueueError) as caught:
-            queue.prepare_state_dir(self.state)
-        self.assertIn("writable by others", str(caught.exception))
+        result = self.run_cli("--", "true")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("writable by others (mode 777)", result.stderr)
 
-    def test_lease_is_a_context_manager_for_embedding(self):
-        state = queue.prepare_state_dir(self.state)
-        keys = resolve_project(str(self.project("a")), "label")
-        with Lease(state=state, keys=keys, command=["x"], slots=1) as lease:
-            self.assertEqual(lease.ticket.state, queue.STATE_RUNNING)
-            self.assertEqual(lease.ticket.slots, [0])
-        self.assertEqual(queue.live_tickets(state), [])
+    def test_symlinked_lock_files_are_refused(self):
+        self.assertEqual(self.run_cli("--slots", "1", "--", "true", cwd=self.project("a")).returncode, 0)
+        lock = next((self.state / "projects").glob("*.lock"))
+        lock.unlink()
+        target = self.tmp / "elsewhere"
+        target.write_text("keep")
+        lock.symlink_to(target)
+        result = self.run_cli("--slots", "1", "--max-wait", "1", "--", "true", cwd=self.project("a"))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(target.read_text(), "keep")
 
-    def test_ticket_numbers_follow_arrival_not_the_clock(self):
-        state = queue.prepare_state_dir(self.state)
-        ids = [queue.new_ticket_id(state) for _ in range(5)]
-        self.assertEqual(ids, sorted(ids))
-        (state / "sequence").write_text("garbage")
-        keys = resolve_project(str(self.project("a")), None)
-        waiting = Lease(state=state, keys=keys, command=["a"], slots=1)
-        waiting.open_ticket()
-        (state / "sequence").unlink()  # counter lost while a build waits
-        later = queue.new_ticket_id(state)
-        self.assertGreater(later, waiting.ticket.id)
-        waiting.release()
+    def test_ticket_numbers_follow_arrival_when_the_counter_is_lost(self):
+        command, release = self.gate()
+        first = self.start("--slots", "1", "--", *command, cwd=self.project("a"))
+        self.wait_for(lambda: len(self.tickets()) == 1, what="the first ticket")
+        for damage in (lambda path: path.write_text("garbage"), lambda path: path.unlink()):
+            damage(self.state / "sequence")
+            count = len(self.tickets())
+            self.start("--slots", "1", "--", "true", cwd=self.project(f"later{count}"))
+            self.wait_for(lambda: len(self.tickets()) == count + 1, what="a later ticket")
+        ids = [t.id for t in self.tickets()]
+        self.assertEqual([t.pid for t in self.tickets()], [p.pid for p in self.procs], ids)
+        release.touch()
+        for proc in self.procs:
+            self.assertEqual(proc.wait(timeout=30), 0)
+        self.assertEqual(first.returncode, 0)
 
-    def test_slots_must_be_positive(self):
-        with self.assertRaises(QueueError):
-            Lease(state=self.state, keys=resolve_project(str(self.work), None), command=["x"], slots=0)
+    def test_bad_option_values_are_refused_by_name(self):
+        for args, text in ((["--slots", "0"], "--slots"), (["--weight", "x"], "--weight"), (["--timeout", "5x"], "--timeout"),
+                           (["--memory-floor", "4Q"], "--memory-floor"), (["--jobs", "many"], "--jobs"), (["--nonsense"], "--nonsense"), (["--slots"], "--slots")):
+            result = self.run_cli(*args, "--", "true")
+            self.assertEqual(result.returncode, 2, args)
+            self.assertIn(text, result.stderr)
 
+    def test_arguments_reach_the_command_untouched_and_records_stay_readable(self):
+        words = ["", "two words", "--flag=x", "caf\u00e9 \U0001f680", "a\\b\"c'd", "line\nbreak", "*"]
+        script = "import json,sys; print(json.dumps(sys.argv[1:]))"
+        result = self.run_cli("--", sys.executable, "-c", script, *words, cwd=self.project("args"))
+        self.assertEqual(json.loads(result.stdout), words)
+        raw = subprocess.run([*COMMAND, "--", "printf", "%s", b"\xff\xfe"], cwd=self.project("args"), env=self.env(), capture_output=True, timeout=30)
+        self.assertEqual((raw.returncode, raw.stdout), (0, b"\xff\xfe"))
+        events = [json.loads(line) for line in (self.state / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["event"] for e in events], ["queued", "started", "finished"] * 2)
+
+    def test_the_command_gets_no_descriptors_of_ours(self):
+        script = "import os; print([n for n in range(3, 64) if os.path.exists(f'/dev/fd/{n}') and not _closed(n)])"
+        script = "import os\ndef _closed(n):\n    try: os.fstat(n)\n    except OSError: return True\n    return False\nprint([n for n in range(3, 64) if not _closed(n)])"
+        self.assertEqual(self.run_cli("--", sys.executable, "-S", "-c", script, cwd=self.project("fds")).stdout.strip(), "[]")
+
+
+class StatsTests(Harness):
+    def stats(self, waits: list[float], *args: str, age: float = 60) -> dict:
+        self.assertEqual(self.run_cli("status").returncode, 0)  # creates the state directory
+        now = time.time() - age
+        lines = [json.dumps({"time": now, "event": "finished", "pid": 1, "project": "/p/app", "exit": 0, "duration": 2, "waited": w}) for w in waits]
+        (self.state / "events.jsonl").write_text("\n".join([*lines, "not json", ""]))
+        return json.loads(self.run_cli("stats", "--json", *args).stdout)
+
+    def test_zero_since_excludes_older_events(self):
+        self.assertEqual(self.stats([1, 2], "--since", "0")["builds"], 0)
+        self.assertEqual(self.stats([1, 2], "--since", "1h")["builds"], 2)
+
+    def test_wait_medians(self):
+        self.assertEqual(self.stats([1, 2, 4, 9])["waitMedian"], 3)
+        self.assertEqual(self.stats([9, 1, 4])["waitMedian"], 4)
+        empty = self.stats([])
+        self.assertEqual((empty["builds"], empty["waitMedian"], empty["waitP90"]), (0, 0, 0))
+
+    def test_totals_and_text(self):
+        data = self.stats([0.2, 5])
+        self.assertEqual((data["builds"], data["waited"], data["busiest"]), (2, 1, [["/p/app", 4]]))
+        self.assertIn("2 builds, 0 failed", self.run_cli("stats").stdout)
 
 
 class TerminalTests(Harness):
@@ -716,45 +793,23 @@ class SafetyTests(Harness):
         self.assertIsNone(bystander.poll(), "a process outside the build was signalled")
 
     def test_an_earlier_waiter_never_deadlocks_on_a_key_a_later_build_holds(self):
-        state = queue.prepare_state_dir(self.state)
-        repo = self.project("repo")
-        (repo / ".git").mkdir(exist_ok=True)
-        (repo / "app").mkdir()
-        keys = resolve_project(str(repo / "app"), None)
-        first, second = (state / "projects" / queue.project_lock_name(k) for k in keys.keys)
+        app = self.project("repo") / "app"
+        app.mkdir()
+        self.assertEqual(self.run_cli("--slots", "1", "--", "true", cwd=app).returncode, 0)  # names both project locks
+        first, second = sorted((self.state / "projects").glob("*.lock"))
         blocker = queue.try_lock(second)  # someone holds the second key, so the later build stops there
-        # An earlier build, waiting for both keys (as after a --coalesce fallback).
-        earlier_id = f"{0:020d}-1-abcdef"  # ahead of every numbered ticket
-        earlier_lock = queue.try_lock(state / "tickets" / f"{earlier_id}.lock")
-        later = Lease(state=state, keys=keys, command=["x"], slots=1, max_wait=5)
-        later.open_ticket()
-        thread = __import__("threading").Thread(target=lambda: self._acquire_quietly(later))
-        thread.start()
-        time.sleep(0.5)  # the later build now holds the first key and waits for the second
-        (state / "tickets" / f"{earlier_id}.json").write_text(json.dumps({
-            "id": earlier_id, "pid": os.getpid(), "created": 0, "state": queue.STATE_PROJECT, "project": "p",
-            "cwd": str(repo / "app"), "command": ["x"], "keys": list(keys.keys)}))
-        self.wait_for(lambda: self._free(first), timeout=5, what="the later build to let go of the first key")
-        os.unlink(state / "tickets" / f"{earlier_id}.json")
-        queue.unlock(earlier_lock)
-        queue.unlock(blocker)
-        thread.join(timeout=10)
-        self.assertEqual(later.ticket.state, queue.STATE_RUNNING)
-        later.release()
-
-    def _acquire_quietly(self, lease):
-        try:
-            lease.acquire()
-        except queue.QueueError:
-            pass
-
-    @staticmethod
-    def _free(path):
-        fd = queue.try_lock(path)
-        if fd is None:
-            return False
-        queue.unlock(fd)
-        return True
+        earlier = self.state / "tickets" / f"{0:020d}-1-abcdef"  # an earlier build, waiting for both keys
+        earlier_lock = queue.try_lock(earlier.with_suffix(".lock"))
+        later = self.start("--slots", "1", "--max-wait", "20", "--", "true", cwd=app)
+        self.wait_for(lambda: queue.is_locked(first), what="the later build to hold the first key")
+        earlier.with_suffix(".json").write_text(json.dumps({
+            "id": earlier.name, "pid": os.getpid(), "created": 0, "state": queue.STATE_PROJECT, "project": "p", "cwd": str(app),
+            "command": ["x"], "keys": [f"dir:{app}", f"dir:{app.parent}"]}))
+        self.wait_for(lambda: not queue.is_locked(first), timeout=10, what="the later build to let go of the first key")
+        earlier.with_suffix(".json").unlink()
+        os.close(earlier_lock)
+        os.close(blocker)
+        self.assertEqual(later.wait(timeout=30), 0)
 
 
 def _alive(pid: int) -> bool:
