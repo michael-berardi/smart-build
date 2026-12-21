@@ -50,7 +50,7 @@ fn texts(o: &Json, k: String) -> Vec<String> {
 }
 
 pub fn decode(raw: String) -> Option<Ticket> {
-    let parsed = std::json::parse(raw);
+    let parsed = std::json::parse(os::json_readable(raw));
     if !parsed.is_ok() { return None; }
     let o: Json = parsed.unwrap();
     if !o.is_object() || text(&o, "id") == "" { return None; }
@@ -137,17 +137,31 @@ fn secret_option(arg: String) -> bool {
 fn secret_name(name: String) -> bool {
     std::regex::is_match("(^|_)(api_key|apikey|token|secret|password|passwd|auth|credential)(_|$)", name.to_lower())
 }
-/// user:password@ in a URL keeps the user and loses the password.
+/// Every user:password@ after "://" keeps the user and loses the password.
 fn hide_url_password(arg: String) -> String {
-    let at_scheme = arg.find("://");
-    if at_scheme < 0 { return arg; }
-    let start = (at_scheme as usize) + 3;
-    let rest = arg.slice(start, arg.len());
-    let at = rest.find("@");
-    let colon = rest.find(":");
-    let slash = rest.find("/");
-    if at < 0 || colon < 1 || colon > at || at == colon + 1 || (slash >= 0 && slash < at) { return arg; }
-    format!("{}{}:***{}", arg.slice(0, start), rest.slice(0, colon as usize), rest.slice(at as usize, rest.len()))
+    let mut out = String::new();
+    let mut rest = arg;
+    while true {
+        let at_scheme = rest.find("://");
+        if at_scheme < 0 { break; }
+        let start = (at_scheme as usize) + 3;
+        out.push_str(rest.slice(0, start));
+        rest = rest.slice(start, rest.len());
+        let user = until(rest.clone(), ":/@");
+        if user == 0 || user == rest.len() || rest.slice(user, user + 1) != ":" { continue; }
+        let after = rest.slice(user + 1, rest.len());
+        let password = until(after.clone(), "@/");
+        if password == 0 || password == after.len() || after.slice(password, password + 1) != "@" { continue; }
+        out.push_str(format!("{}:***", rest.slice(0, user)));
+        rest = after.slice(password, after.len());
+    }
+    format!("{}{}", out, rest)
+}
+/// How many bytes come before the first of `stops` or white space.
+fn until(text: String, stops: String) -> usize {
+    let mut i: usize = 0;
+    while i < text.len() && !stops.contains(text.slice(i, i + 1)) && !" \t\n\r".contains(text.slice(i, i + 1)) { i = i + 1; }
+    i
 }
 
 /// Mask arguments that look like secrets before anything is written to disk; the command itself gets the originals.
@@ -160,10 +174,10 @@ pub fn redact(command: Vec<String>) -> Vec<String> {
         let eq = arg.find("=");
         let name = if eq >= 0 { arg.slice(0, eq as usize) } else { arg.clone() };
         let mut shown = arg.clone();
-        if hide_next {
-            hide_next = false;
-            if !arg.starts_with("-") { shown = "***"; }
-        } else if eq >= 0 && secret_name(name.clone()) { shown = format!("{}=***", name); }
+        let value = hide_next && !arg.starts_with("-");  // another option is not the previous one's value
+        hide_next = false;
+        if value { shown = "***"; }
+        else if eq >= 0 && secret_name(name.clone()) { shown = format!("{}=***", name); }
         else if secret_option(name.clone()) {
             if eq >= 0 { shown = format!("{}=***", name); } else { hide_next = true; }
         }

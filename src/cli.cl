@@ -13,6 +13,12 @@ pub fn help() -> String {
         "environment:\n  SMART_BUILD_SLOTS          default for --slots\n  SMART_BUILD_MEMORY_FLOOR   default for --memory-floor\n  SMART_BUILD_COALESCE=1     turn on --coalesce\n  SMART_BUILD_STATE_DIR      state directory (default $XDG_STATE_HOME/smart-build or ~/.local/state/smart-build)\n  SMART_BUILD_NO_UPDATE_CHECK=1  no daily release check or update notice\n\nexit status: the command's own; 124 timed out; 75 no turn within --max-wait; 2 refused (the message says why);\n126/127 the command could not be run; 128+N interrupted by signal N; `update --check` uses 10 for an update.")
 }
 
+pub fn command_help(command: String) -> String {
+    if command == "status" { return "usage: smart-build status [--json]\n\nWhat runs and what waits, right now.\n\noptions:\n  -h, --help            show this help message and exit\n  --json                machine-readable output\n"; }
+    if command == "stats" { return "usage: smart-build stats [--since DURATION] [--json]\n\nHow long builds took and waited.\n\noptions:\n  -h, --help            show this help message and exit\n  --json                machine-readable output\n  --since DURATION      only builds that finished this recently (e.g. 24h)\n"; }
+    "usage: smart-build update [--check | --skip | --auto on|off|status | --checks on|off | --rollback]\n\nInstall the latest release, or one of these:\n\noptions:\n  -h, --help            show this help message and exit\n  --check               report the latest release; exit 0 current, 10 available, 1 failed\n  --skip                hide this version's notice until a newer release\n  --rollback            restore the previous install (installer installs only)\n  --auto on|off|status  turn automatic updates on or off, or report them\n  --checks on|off       turn the daily check and its notice on or off\n"
+}
+
 /// "12.5" read as a number and the unit after it, or an error for anything else.
 fn number_and_unit(raw: String) -> Option<f64> {
     if !std::regex::is_match("^[0-9]+(\\.[0-9]+)?$", raw.clone()) { return None; }
@@ -117,11 +123,17 @@ pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
             return Ok(o);
         }
         i = i + 1;
+        if word.len() > 2 && std::regex::is_match("^-[qh]+$", word.clone()) {  // -qh is -q -h
+            o.quiet = true;
+            if word.contains("h") { o.show_help = true; return Ok(o); }
+            continue;
+        }
         let eq = word.find("=");
         let typed = if eq >= 0 && word.starts_with("--") { word.slice(0, eq as usize) } else { word.clone() };
         let name = if typed == "-q" { "--quiet" } else if typed == "-h" { "--help" } else if typed.starts_with("--") { long_option(typed.clone()) } else { "" };
         if name == "" { return Err(format!("unrecognized arguments: {}", word)); }
         if name == "?" { return Err(format!("ambiguous option: {}", typed)); }
+        if (name == "--help" || name == "--version") && eq >= 0 { return Err(format!("argument {}: ignored explicit argument", name)); }
         if name == "--help" { o.show_help = true; return Ok(o); }
         if name == "--version" { o.show_version = true; return Ok(o); }
         let flag = name == "--coalesce" || name == "--no-wait" || name == "--dry-run" || name == "--quiet";

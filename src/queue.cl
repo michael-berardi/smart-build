@@ -21,10 +21,21 @@ pub fn expand(path: String) -> String {
 
 pub fn default_state() -> String {
     let chosen = os::env("SMART_BUILD_STATE_DIR");
-    if chosen != "" { return expand(chosen); }
+    if chosen != "" { return tidy(expand(chosen)); }
     let base = os::env("XDG_STATE_HOME");
-    if base != "" { return std::path::join(base, "smart-build"); }
-    std::path::join(std::env::home_dir(), ".local/state/smart-build")
+    if base != "" { return tidy(std::path::join(base, "smart-build")); }
+    tidy(std::path::join(std::env::home_dir(), ".local/state/smart-build"))
+}
+/// One spelling per path, the one 0.x used: no trailing or doubled "/" and no "." parts. A nested build recognizes the
+/// queue it already is in by comparing spellings.
+fn tidy(path: String) -> String {
+    let parts = path.split("/");
+    let mut kept: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < parts.len() { if parts[i] != "" && parts[i] != "." { kept.push(parts[i].clone()); } i = i + 1; }
+    let root = if !path.starts_with("/") { "" } else if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" };
+    let out = format!("{}{}", root, kept.join("/"));
+    if out == "" { "." } else { out }
 }
 
 /// "" when the directory is ready, else why it is refused.
@@ -58,21 +69,9 @@ fn git_top(directory: String) -> String {
     ""
 }
 
-/// Bytes outside ASCII letters, digits and "-_." are dropped from the readable part; the hash carries the identity.
+/// The name 0.x gives the same lock, so the two versions exclude each other. The hash carries the identity.
 pub fn lock_name(key: String) -> String {
-    let base = std::path::file_name(key.clone()).to_lower();
-    let bytes = base.as_bytes();
-    let mut safe = String::new();
-    let mut i: usize = 0;
-    while i < bytes.len() && safe.len() < 32 {
-        let b = bytes[i] as i64;
-        let word = (b >= 97 && b <= 122) || (b >= 48 && b <= 57);
-        if word || ((b == 45 || b == 46) && safe.len() > 0) || b == 95 { safe.push_str(base.slice(i, i + 1)); }
-        i = i + 1;
-    }
-    while safe.ends_with("-") || safe.ends_with(".") { safe = safe.slice(0, safe.len() - 1); }
-    if safe == "" { safe = "project"; }
-    format!("{}-{}.lock", safe, std::crypto::sha256::str(key).slice(0, 16))
+    format!("{}-{}.lock", os::lock_stem(std::path::file_name(key.clone())), std::crypto::sha256::str(key).slice(0, 16))
 }
 
 /// Everything one build serializes on. The second value is "" or why the directory is refused.
@@ -156,8 +155,10 @@ fn next_id(state: String) -> String {
         let alive = tickets::live(state);
         let mut i: usize = 0;
         while i < alive.len() {
-            let n: i64 = alive[i].id.slice(0, 20).parse_i64().unwrap_or(0);
-            if n > current { current = n; }
+            if tickets::valid_id(alive[i].id.clone()) {
+                let n: i64 = alive[i].id.slice(0, 20).parse_i64().unwrap_or(0);
+                if n > current { current = n; }
+            }
             i = i + 1;
         }
     }
@@ -228,7 +229,7 @@ fn earlier_wants(l: &Lease, from: usize, to: usize) -> bool {
     while i < l.cache.len() {
         if l.cache[i].state == "waiting-project" && os::before(l.cache[i].id.clone(), l.ticket.id.clone()) {
             let mut k = from;
-            while k < to { if holds(l.cache[i].keys.clone(), l.keys.keys[k].clone()) { return true; } k = k + 1; }
+            while k < to { if holds(l.cache[i].keys.clone(), os::readable(l.keys.keys[k].clone())) { return true; } k = k + 1; }
         }
         i = i + 1;
     }
@@ -316,26 +317,30 @@ pub fn short_name(project: String) -> String {
     std::path::file_name(p)
 }
 
-fn take_slots(l: &mut Lease) -> bool {
+/// "" with the slots taken, "busy", or why a slot cannot be used.
+fn take_slots(l: &mut Lease) -> String {
     let mut fds: Vec<i64> = Vec::new();
     let mut numbers: Vec<i64> = Vec::new();
     let mut n: i64 = 0;
     while n < l.slots && (fds.len() as i64) < l.weight {
         let digits = format!("{}", n);
         let pad = if digits.len() < 3 { "000".slice(0, 3 - digits.len()) } else { "" };
-        let fd = os::try_lock(format!("{}/slots/slot-{}{}.lock", l.state, pad, digits));
+        let path = format!("{}/slots/slot-{}{}.lock", l.state, pad, digits);
+        let fd = os::try_lock(path.clone());
         if fd >= 0 { fds.push(fd); numbers.push(n); }
+        else if fd < -1 {
+            let why = format!("lock file unusable: {}: {}", path, os::last_error());
+            unlock_all(fds);
+            return why;
+        }
         n = n + 1;
     }
-    if (fds.len() as i64) < l.weight {
-        let mut i: usize = 0;
-        while i < fds.len() { os::unlock(fds[i]); i = i + 1; }
-        return false;
-    }
+    if (fds.len() as i64) < l.weight { unlock_all(fds); return "busy"; }
     l.slot_fds = fds;
     l.ticket.slots = numbers;
-    true
+    ""
 }
+fn unlock_all(fds: Vec<i64>) { let mut i: usize = 0; while i < fds.len() { os::unlock(fds[i]); i = i + 1; } }
 
 fn wait_for_slots(l: &mut Lease) -> String {
     let began = os::mono();
@@ -356,7 +361,9 @@ fn wait_for_slots(l: &mut Lease) -> String {
         let mut reason = format!("position {} in queue", ahead + 1);
         if ahead == 0 {
             // Memory is only worth reading once slots are free.
-            if take_slots(&mut *l) {
+            let taken = take_slots(&mut *l);
+            if taken != "" && taken != "busy" { return taken; }
+            if taken == "" {
                 reason = memory_hold(&mut *l, running);
                 if reason == "" { return ""; }
                 let mut k: usize = 0;

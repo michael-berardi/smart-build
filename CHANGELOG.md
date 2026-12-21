@@ -13,6 +13,14 @@ longer needed. Commands, options, exit statuses, output, the state folder and th
 - `smart-build update --rollback` right after the upgrade goes back to the 0.x copy.
 - The update check runs `curl`.
 
+### Fixed
+- The command line kept in tickets and the event log masks every URL password, not only the first in an argument, and
+  a secret option that directly follows another one (`--auth --password=...`).
+- `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
+  signals at once, and a reader that is only slow receives all output.
+- With standard input, output or error closed by the caller, their numbers no longer go to lock files.
+- A failed or interrupted install or upgrade puts the earlier version back.
+
 ### Removed
 - The Python package, with its `smart_build.queue.Lease` embedding API and the uv and pipx installs. Embed the queue
   by running `smart-build -- <command>`. uv and pipx copies keep working on 0.x; their `update` names the installer.

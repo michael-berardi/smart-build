@@ -217,5 +217,27 @@ class Updates(unittest.TestCase):
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
 
+    def test_a_build_that_was_running_during_an_update_keeps_the_rollback_copy(self):
+        previous = self.home / "bin" / "smart-build.previous"
+        old = subprocess.Popen([str(self.binary), "-q", "--", "sleep", "1.5"], env=self.env())
+        time.sleep(0.5)
+        os.link(self.binary, previous)
+        staged = self.home / "bin" / "smart-build.new"
+        shutil.copy2(BINARY, staged)
+        os.replace(staged, self.binary)
+        self.assertEqual(old.wait(30), 0)
+        self.assertTrue(previous.exists(), "the old version removed its own rollback copy")
+        self.assertEqual(self.cli("-q", "--", "true").returncode, 0)
+        self.assertFalse(previous.exists())
+
+    def test_an_installer_at_an_unexpected_address_is_refused(self):
+        self.server.files["x"] = INSTALLER
+        for address in (f"{self.base}/assets/x", "x"):
+            self.server.record["assets"][0]["browser_download_url"] = address
+            done = self.cli("update")
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("unexpected address", done.stderr)
+        self.assertFalse((self.home / "installed").exists())
+
 if __name__ == "__main__":
     unittest.main()

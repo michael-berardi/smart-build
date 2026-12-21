@@ -202,6 +202,7 @@ fn install(r: &Release, log: String) -> String {
     let home = installer_home();
     if home == "" { return unmanaged(); }
     if r.script == "" || r.sums == "" { return format!("release {} has no install.sh or SHA256SUMS asset", r.version); }
+    if !r.script.ends_with("/install.sh") { return format!("release {} names an unexpected address for install.sh: {}", r.version, os::clip(r.script.clone(), 100)); }
     let sums = get(r.sums.clone(), 60);
     if sums.is_err() { return format!("download failed: {}", sums.unwrap_err()); }
     let script = get(r.script.clone(), 60);
@@ -210,7 +211,7 @@ fn install(r: &Release, log: String) -> String {
     let want = checksum_for("install.sh", sums.unwrap());
     if want == "" || std::crypto::sha256::str(text.clone()) != want { return "install.sh does not match the release's SHA256SUMS; nothing was installed"; }
     let folder = std::path::join(std::env::temp_dir(), format!("smart-build-update-{}-{}", os::pid(), os::random_hex()));
-    if os::mkdir_private(folder.clone()) != 0 { return format!("no temporary folder: {}", os::last_error()); }
+    if !os::mkdir_new(folder.clone()) { return format!("no temporary folder: {}", os::last_error()); }
     let path = format!("{}/install.sh", folder);
     let mut code: i64 = 1;
     if os::write_private(path.clone(), text) {
@@ -225,10 +226,11 @@ fn install(r: &Release, log: String) -> String {
     if code != 0 { return format!("the installer failed with exit status {}", code); }
     ""
 }
-/// Once a new version has run a build or status, the copy kept for --rollback can go.
+/// Once a new version has run a build or status, the copy kept for --rollback can go. A build that was already running
+/// when the update came is the old version: it must leave the copy alone.
 pub fn settle() {
     let home = installer_home();
-    if home == "" { return; }
+    if home == "" || !os::unreplaced() { return; }
     let kept = format!("{}/bin/smart-build.previous", home);
     if std::fs::is_file(kept.clone()) { os::unlink(kept); }
     let venv = format!("{}/venv.previous", home);  // what the 0.4 installer kept
@@ -301,8 +303,8 @@ fn ask(question: String, otherwise: bool) -> bool {
 fn refuse(why: String) -> i32 { std::io::eprintln(format!("smart-build: {}", why)); 2 }
 fn update_usage(why: String) -> i32 {
     std::io::eprintln("usage: smart-build update [--check | --skip | --auto on|off|status | --checks on|off | --rollback]");
-    if why != "" { std::io::eprintln(format!("smart-build update: error: {}", why)); return 2; }
-    0
+    std::io::eprintln(format!("smart-build update: error: {}", why));
+    2
 }
 
 pub fn command(words: Vec<String>) -> i32 {
@@ -317,7 +319,7 @@ pub fn command(words: Vec<String>) -> i32 {
     let verb = if list.len() > 0 { list[0].clone() } else { "" };
     let value = if list.len() > 1 { list[1].clone() } else { "" };
     let takes = verb == "--auto" || verb == "--checks";
-    if verb == "-h" || verb == "--help" { let _said = update_usage(""); return 0; }
+    if verb == "-h" || verb == "--help" { print!("{}", cli::command_help("update")); return 0; }
     if verb != "" && !takes && verb != "--check" && verb != "--skip" && verb != "--rollback" { return update_usage(format!("unrecognized arguments: {}", verb)); }
     if list.len() > (if takes { 2 } else { 1 }) { return update_usage("only one action at a time"); }
     if takes && value != "on" && value != "off" && !(verb == "--auto" && value == "status") { return update_usage(format!("argument {}: invalid choice: '{}'", verb, value)); }

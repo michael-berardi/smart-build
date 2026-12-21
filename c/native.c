@@ -91,6 +91,7 @@ int64_t sb_try_lock(ClackString path) {
         close(fd);
     }
     free(p);
+    if (out == -4) snprintf(last_error, sizeof last_error, "it is replaced again and again");
     return out;
 }
 void sb_unlock(int64_t fd) { if (fd >= 0) { flock_retry((int)fd, LOCK_UN); close((int)fd); } }
@@ -132,6 +133,72 @@ bool sb_seq_write_close(int64_t fd, int64_t value) {
     if (!ok) set_error(errno);
     close((int)fd);
     return ok;
+}
+
+/* ---- the readable part of a lock file's name ---- */
+#include "unicode_names.h"
+static bool listed(const uint32_t (*table)[2], size_t count, uint32_t c) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (c > table[mid][1]) lo = mid + 1; else hi = mid; }
+    return lo < count && c >= table[lo][0];
+}
+#define LISTED(table, c) listed(table, sizeof(table) / sizeof((table)[0]), c)
+static bool is_letter(uint32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+static bool is_alnum(uint32_t c) { return c < 0x80 ? is_letter(c) || (c >= '0' && c <= '9') : LISTED(ALNUM, c); }
+static bool is_cased(uint32_t c) { return c < 0x80 ? is_letter(c) : LISTED(CASED, c); }
+static bool is_skipped(uint32_t c) { return c == '.' || (c >= 0x80 && LISTED(SKIPPED, c)); }
+static uint32_t to_lower(uint32_t c) {
+    if (c < 0x80) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    for (size_t i = 0; i < sizeof LOWER / sizeof LOWER[0]; i++)
+        if (c >= (uint32_t)LOWER[i][0] && c <= (uint32_t)LOWER[i][1]) return (c - (uint32_t)LOWER[i][0]) % (uint32_t)LOWER[i][2] ? c : (uint32_t)((int32_t)c + LOWER[i][3]);
+    return c;
+}
+/* One UTF-8 character at s[0..n), its length in *len; -1 and length 1 for a byte that starts none. */
+static int32_t scalar(const char *s, size_t n, int *len) {
+    unsigned char c = (unsigned char)s[0];
+    *len = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
+    if (*len == 1) return c;
+    uint32_t cp = c & (0xffu >> (*len + 1));
+    bool ok = *len > 0 && (size_t)*len <= n;
+    for (int k = 1; ok && k < *len; k++) { unsigned char d = (unsigned char)s[k]; ok = (d & 0xc0) == 0x80; cp = cp << 6 | (d & 0x3f); }
+    if (ok && ((*len == 3 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) || (*len == 4 && (cp < 0x10000 || cp > 0x10ffff)))) ok = false;
+    if (!ok) { *len = 1; return -1; }
+    return (int32_t)cp;
+}
+static size_t put_scalar(char *out, uint32_t c) {
+    if (c < 0x80) { out[0] = (char)c; return 1; }
+    int n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    for (int k = n - 1; k > 0; k--) { out[k] = (char)(0x80 | (c & 0x3f)); c >>= 6; }
+    out[0] = (char)((0xf00u >> n) | c);
+    return (size_t)n;
+}
+/* Letters, digits and "-_.", without "-" or "." at the ends, in lower case, at most 32 characters: exactly the name 0.x
+ * gives a lock file. A byte that is not UTF-8 is dropped; 0.x refused such a name. */
+ClackString sb_lock_stem(ClackString s) {
+    uint32_t *c = malloc((s.len + 1) * 2 * sizeof *c); size_t n = 0;
+    if (!c) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    for (size_t i = 0; i < s.len;) {
+        int len; int32_t cp = scalar(s.data + i, s.len - i, &len); i += (size_t)len;
+        if (cp >= 0 && (is_alnum((uint32_t)cp) || cp == '-' || cp == '_' || cp == '.')) c[n++] = (uint32_t)cp;
+    }
+    size_t from = 0;
+    while (from < n && (c[from] == '-' || c[from] == '.')) from++;
+    while (n > from && (c[n - 1] == '-' || c[n - 1] == '.')) n--;
+    char out[32 * 4]; size_t used = 0; int shown = 0;
+    for (size_t i = from; i < n && shown < 32; i++) {
+        uint32_t low = to_lower(c[i]);
+        if (c[i] == 0x3a3) {  /* a capital sigma that ends a word */
+            size_t left = i, right = i + 1;
+            while (left > from && is_skipped(c[left - 1])) left--;
+            while (right < n && is_skipped(c[right])) right++;
+            bool before = left > from && is_cased(c[left - 1]), after = right < n && is_cased(c[right]);
+            if (before && !after) low = 0x3c2;
+        }
+        if (c[i] == 0x130) { used += put_scalar(out + used, 'i'); if (++shown == 32) break; low = 0x307; }
+        used += put_scalar(out + used, low); shown++;
+    }
+    free(c);
+    return used ? clack_str_from_len(out, used) : clack_str_from_len("project", 7);
 }
 
 /* ---- private files ---- */
@@ -184,6 +251,7 @@ int64_t sb_mtime_ns(ClackString path) {
 int64_t sb_mkdir_private(ClackString path) {
     char *p = cstr(path);
     int64_t out = 0;
+    if (!*p) { free(p); set_error(ENOENT); return 1; }
     for (char *c = p + 1; ; c++) {
         if (*c != '/' && *c != '\0') continue;
         char keep = *c; *c = '\0';
@@ -197,6 +265,8 @@ int64_t sb_mkdir_private(ClackString path) {
     free(p);
     return out;
 }
+/* A folder that must not exist yet, so nobody else can have prepared it. */
+bool sb_mkdir_new(ClackString path) { char *p = cstr(path); bool ok = mkdir(p, 0700) == 0; if (!ok) set_error(errno); free(p); return ok; }
 /* 0 fine, 1 another user's, 2 writable by others, 3 not writable, 4 cannot be read. */
 int64_t sb_dir_trust(ClackString path) {
     char *p = cstr(path); struct stat s; int64_t out = 0;
@@ -226,18 +296,6 @@ ClackString sb_real_directory(ClackString path) {
 #endif
     return clack_str_from_len(real, strlen(real));
 }
-/* Copies path from offset to stdout (1) or stderr (2). The new offset, or -1 when there is no file. */
-int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
-    char *p = cstr(path), buf[65536];
-    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    free(p);
-    if (fd < 0) return -1;
-    ssize_t n;
-    while ((n = pread(fd, buf, sizeof buf, offset)) > 0) { (void)write_all((int)sink, buf, (size_t)n); offset += n; }
-    close(fd);
-    return offset;
-}
-
 /* ---- the machine ---- */
 int64_t sb_cpus(void) {
 #ifdef __linux__
@@ -262,7 +320,9 @@ int64_t sb_available_memory(void) {
 #ifdef __APPLE__
     vm_statistics64_data_t vm; mach_msg_type_number_t count = HOST_VM_INFO64_COUNT; vm_size_t page;
     mach_port_t host = mach_host_self();
-    if (host_page_size(host, &page) != KERN_SUCCESS || host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) return -1;
+    bool ok = host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    if (!ok) return -1;
     return ((int64_t)vm.free_count + vm.inactive_count + vm.purgeable_count) * (int64_t)page;
 #else
     FILE *f = fopen("/proc/meminfo", "re"); char line[256]; long long kib = -1;
@@ -311,6 +371,82 @@ static bool open_wake(void) {
     return true;
 }
 static void drain_wake(void) { char b[256]; while (read(wake[0], b, sizeof b) > 0) {} }
+
+/* ---- output that may have a slow or stopped reader ---- */
+/* Writes what fits right now to a sink that poll says is ready. Bytes taken, 0 for none, -1 when the reader is gone.
+ * The sink is shared with other programs, so it stays in blocking mode: only as much as a pipe always takes at once is
+ * written, except to a file. */
+static ssize_t sink_some(int fd, const char *p, size_t n) {
+    struct stat s;
+    if (n > PIPE_BUF && (fstat(fd, &s) != 0 || !S_ISREG(s.st_mode))) n = PIPE_BUF;
+    ssize_t w = write(fd, p, n);
+    if (w >= 0) return w;
+    return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+}
+/* A message of our own on stderr, given up when its reader has stopped reading. */
+static void note(const char *text, int n) {
+    struct pollfd out = { 2, POLLOUT, 0 };
+    if (n > 0 && poll(&out, 1, 500) > 0) (void)sink_some(2, text, (size_t)n);
+}
+/* Copies path from offset to stdout (1) or stderr (2) until its end, a stop signal, or a reader that takes nothing for a
+ * tenth of a second. The new offset, or -1 when there is no file. What a closed reader cannot get counts as copied. */
+int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {
+    char *p = cstr(path), buf[65536];
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(p);
+    if (fd < 0) return -1;
+    ssize_t n;
+    while (!first_signal && (n = pread(fd, buf, sizeof buf, offset)) > 0) {
+        for (ssize_t at = 0; at < n;) {
+            struct pollfd out = { (int)sink, POLLOUT, 0 };
+            int ready = poll(&out, 1, 100);
+            if (first_signal || ready == 0) { close(fd); return offset; }
+            if (ready < 0) continue;
+            ssize_t w = sink_some((int)sink, buf + at, (size_t)(n - at));
+            if (w < 0) w = n - at;
+            at += w; offset += w;
+        }
+    }
+    close(fd);
+    return offset;
+}
+
+/* ---- this program ---- */
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+ClackString sb_self_path(void) {
+    char raw[PATH_MAX], real[PATH_MAX];
+#ifdef __APPLE__
+    uint32_t size = sizeof raw;
+    if (_NSGetExecutablePath(raw, &size) != 0) return clack_str_from_len("", 0);
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof raw - 1);
+    if (n <= 0) return clack_str_from_len("", 0);
+    raw[n] = '\0';
+#endif
+    if (!realpath(raw, real)) return clack_str_from_len("", 0);
+    return clack_str_from_len(real, strlen(real));
+}
+static bool self_stat(struct stat *s) {
+    ClackString path = sb_self_path();
+    if (!path.len) return false;
+    char *p = cstr(path); bool ok = stat(p, s) == 0;
+    free(p);
+    return ok;
+}
+static struct stat started_as; static bool know_start;
+/* First thing in main. A descriptor 0, 1 or 2 the caller closed would be handed to the next file opened, so that a lock
+ * file received the command's output; /dev/null takes the place instead. */
+void sb_begin(void) {
+    for (int fd = 0; fd <= 2; fd++) if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) < 0) _exit(126);
+    know_start = self_stat(&started_as);
+}
+/* The file this program was started from is still the one at its path: no update has replaced it meanwhile. */
+bool sb_unreplaced(void) {
+    struct stat now;
+    return know_start && self_stat(&now) && now.st_dev == started_as.st_dev && now.st_ino == started_as.st_ino;
+}
 
 /* ---- the guard: first process of the command's group ---- */
 
@@ -540,6 +676,9 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
     if (tty >= 0) handle(SIGCONT, on_continue);
     (void)!write(watch[1], "g", 1);  /* the command starts only now, once the terminal is its own */
 
+    /* A slow reader of our output must not hold up the time limit, a signal or the other stream, so nothing here blocks:
+     * each stream is read again only once what it gave before has been passed on. */
+    static char pending[2][65536]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
     bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true };
     double kill_at = 0, drain_until = 0;
     int status = 0;
@@ -549,8 +688,9 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
             if (first_signal && !stopping) { stopping = true; kill_at = now + grace; begin_stop(group, first_signal); }
             if (timeout >= 0 && !stopping && now - started >= timeout) {
                 outcome.timed_out = true; stopping = true; kill_at = now + grace;
-                fprintf(stderr, "smart-build: timed out after %gs; stopping the command\n", timeout);
                 begin_stop(group, SIGTERM);
+                char said[96];
+                note(said, snprintf(said, sizeof said, "smart-build: timed out after %gs; stopping the command\n", timeout));
             }
             if (stopping && !killed && now >= kill_at) { killed = true; if (group_alive(group)) killpg(group, SIGKILL); }
             if (continued) { continued = 0; if (tty >= 0 && foreground_is(tty, getpgrp())) set_foreground(tty, group); }
@@ -571,23 +711,39 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
                 }
                 continue;
             } else if (done == group) exited = true;
-            if (exited) drain_until = sb_mono() + 5;
+            if (exited) drain_until = sb_mono() + (stopping ? 1 : 5);
         }
-        if (exited && !open_out[0] && !open_out[1]) break;
-        if (exited && sb_mono() >= drain_until) break;
-        double wait = exited ? drain_until - now : -1;
+        /* What a reader is merely slow to take is kept for it, however long that lasts. Otherwise the output ends five
+         * seconds after the command, or one after a stop: something left behind may hold the pipes open for good. */
+        bool unread = left[0] || left[1], slow = unread && !stopping && !first_signal;
+        if (exited && !open_out[0] && !open_out[1] && !unread) break;
+        if (exited && !slow && sb_mono() >= drain_until) break;
+        double wait = exited && !slow ? drain_until - sb_mono() : -1;
+        if (exited && !slow && wait < 0) wait = 0;
         if (!exited && timeout >= 0 && !stopping) wait = started + timeout - now;
         if (!exited && stopping && !killed) wait = kill_at - now;
         int ms = wait < 0 ? -1 : wait > 3600 ? 3600000 : (int)(wait * 1000) + 1;
-        struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { open_out[0] ? pipes[0][0] : -1, POLLIN, 0 }, { open_out[1] ? pipes[1][0] : -1, POLLIN, 0 } };
-        if (poll(fds, 3, ms) <= 0) continue;
+        struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
+        for (int i = 0; i < 2; i++) {
+            if (left[i]) fds[i + 1] = (struct pollfd){ i + 1, POLLOUT, 0 };
+            else if (open_out[i]) fds[i + 1] = (struct pollfd){ pipes[i][0], POLLIN, 0 };
+        }
+        double asleep = sb_mono();
+        int ready = poll(fds, 3, ms);
+        if (exited && slow) drain_until += sb_mono() - asleep;
+        if (ready <= 0) continue;
         if (fds[0].revents) drain_wake();
         for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
-            char buf[65536]; ssize_t n = read(pipes[i][0], buf, sizeof buf);
+            if (left[i]) {
+                ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
+                if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; }
+                continue;
+            }
+            ssize_t n = read(pipes[i][0], pending[i], sizeof pending[i]);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { open_out[i] = false; continue; }
-            if (sink_ok[i]) sink_ok[i] = write_all(i + 1, buf, (size_t)n);
-            (void)write_all(logs[i], buf, (size_t)n);
+            (void)write_all(logs[i], pending[i], (size_t)n);
+            if (sink_ok[i]) { from[i] = 0; left[i] = (size_t)n; }
         }
     }
     if (tty >= 0) {
@@ -620,19 +776,46 @@ ClackString sb_json_ascii(ClackString s) {
         const char *plain = strchr("\"\\\n\r\t\f\b", c);
         if (c && plain) { out[n++] = '\\'; out[n++] = "\"\\nrtfb"[plain - "\"\\\n\r\t\f\b"]; i++; continue; }
         if (c >= 0x20 && c < 0x7f) { out[n++] = (char)c; i++; continue; }
-        uint32_t cp = 0; int len = c < 0x80 ? 1 : c >= 0xc2 && c < 0xe0 ? 2 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xf0 && c < 0xf5 ? 4 : 0;
-        bool ok = len > 0 && i + (size_t)len <= s.len;
-        if (ok) {
-            cp = len == 1 ? c : c & (0xffu >> (len + 1));
-            for (int k = 1; k < len; k++) { unsigned char d = (unsigned char)s.data[i + (size_t)k]; if ((d & 0xc0) != 0x80) ok = false; cp = cp << 6 | (d & 0x3f); }
-            if ((len == 3 && (cp < 0x800 || (cp >= 0xd800 && cp < 0xe000))) || (len == 4 && (cp < 0x10000 || cp > 0x10ffff))) ok = false;
-        }
-        if (!ok) { cp = 0xdc00u + c; len = 1; }  /* Python's surrogateescape for bytes that are not UTF-8 */
+        int len; int32_t known = scalar(s.data + i, s.len - i, &len);
+        uint32_t cp = known >= 0 ? (uint32_t)known : 0xdc00u + c;  /* Python's surrogateescape for bytes that are not UTF-8 */
         if (cp >= 0x10000) { cp -= 0x10000; n += (size_t)sprintf(out + n, "\\u%04x\\u%04x", 0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)); }
         else n += (size_t)sprintf(out + n, "\\u%04x", cp);
         i += (size_t)len;
     }
     out[n++] = '"';
+    ClackString result = clack_str_from_len(out, n);
+    free(out);
+    return result;
+}
+
+/* The same text with U+FFFD for every byte that is not UTF-8. */
+ClackString sb_readable(ClackString s) {
+    char *out = malloc(s.len * 3 + 1); size_t n = 0;
+    if (!out) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    for (size_t i = 0; i < s.len;) {
+        int len; int32_t cp = scalar(s.data + i, s.len - i, &len);
+        n += put_scalar(out + n, cp < 0 ? 0xfffd : (uint32_t)cp); i += (size_t)len;
+    }
+    ClackString result = clack_str_from_len(out, n);
+    free(out);
+    return result;
+}
+static int hex4(const char *s) { int v = 0; for (int i = 0; i < 4; i++) { const char *d = "0123456789abcdef", *at = s[i] ? strchr(d, s[i] | 32) : NULL; if (!at) return -1; v = v * 16 + (int)(at - d); } return v; }
+/* JSON with half a surrogate pair, which is how such a byte is written there, replaced by U+FFFD so that it parses. */
+ClackString sb_json_readable(ClackString s) {
+    char *out = malloc(s.len + 1); size_t n = 0;
+    if (!out) { fputs("smart-build: out of memory\n", stderr); _exit(1); }
+    for (size_t i = 0; i < s.len;) {
+        size_t take = s.data[i] == '\\' && i + 1 < s.len ? 2 : 1;
+        int unit = take == 2 && s.data[i + 1] == 'u' && i + 6 <= s.len ? hex4(s.data + i + 2) : -1;
+        if (unit >= 0) take = 6;
+        if (unit >= 0xd800 && unit < 0xe000) {
+            int next = unit < 0xdc00 && i + 12 <= s.len && s.data[i + 6] == '\\' && s.data[i + 7] == 'u' ? hex4(s.data + i + 8) : -1;
+            if (next >= 0xdc00 && next < 0xe000) take = 12;
+            else { memcpy(out + n, "\\ufffd", 6); n += 6; i += 6; continue; }
+        }
+        memcpy(out + n, s.data + i, take); n += take; i += take;
+    }
     ClackString result = clack_str_from_len(out, n);
     free(out);
     return result;
@@ -644,26 +827,16 @@ bool sb_before(ClackString a, ClackString b) {
     int c = n ? memcmp(a.data, b.data, n) : 0;
     return c < 0 || (c == 0 && a.len < b.len);
 }
-ClackString sb_fixed(double value, int64_t places) { char b[64]; int n = snprintf(b, sizeof b, "%.*f", (int)places, value); return clack_str_from_len(b, (size_t)n); }
-ClackString sb_general(double value) { char b[64]; int n = snprintf(b, sizeof b, "%g", value); return clack_str_from_len(b, (size_t)n); }
-
-/* ---- updates: this program's own path, and a check that outlives the command ---- */
-#ifdef __APPLE__
-#include <mach-o/dyld.h>
-#endif
-ClackString sb_self_path(void) {
-    char raw[PATH_MAX], real[PATH_MAX];
-#ifdef __APPLE__
-    uint32_t size = sizeof raw;
-    if (_NSGetExecutablePath(raw, &size) != 0) return clack_str_from_len("", 0);
-#else
-    ssize_t n = readlink("/proc/self/exe", raw, sizeof raw - 1);
-    if (n <= 0) return clack_str_from_len("", 0);
-    raw[n] = '\0';
-#endif
-    if (!realpath(raw, real)) return clack_str_from_len("", 0);
-    return clack_str_from_len(real, strlen(real));
+static ClackString number_text(const char *b, size_t size, int n) { return n < 0 ? clack_str_from_len("0", 1) : clack_str_from_len(b, (size_t)n < size ? (size_t)n : size - 1); }
+/* The largest double has 309 digits before the point. One that is not a number, or infinite, is written as 0. */
+ClackString sb_fixed(double value, int64_t places) {
+    char b[400];
+    if (!(value - value == 0)) value = 0;
+    return number_text(b, sizeof b, snprintf(b, sizeof b, "%.*f", places < 0 ? 0 : places > 20 ? 20 : (int)places, value));
 }
+ClackString sb_general(double value) { char b[64]; return number_text(b, sizeof b, snprintf(b, sizeof b, "%g", value)); }
+
+/* ---- updates: a check that outlives the command, and the installer ---- */
 /* Starts `path word` in its own session at low priority with no terminal and no inherited files. Never waited for. */
 void sb_detach(ClackString path, ClackString word) {
     char *p = cstr(path), *w = cstr(word), *argv[] = { p, w, NULL };

@@ -57,7 +57,9 @@ fn share_result(l: &mut Lease, first: String, timeout: f64) -> i64 {
             let a = os::replay(out_path, out, 1); if a >= 0 { out = a; }
             let b = os::replay(err_path, err, 2); if b >= 0 { err = b; }
         }
-        if result >= 0 {
+        // A reader that is slow or paused gets the rest of the output before this ends.
+        let all_shown = std::fs::file_size(queue::run_path(l.state.clone(), leader.clone(), "out")) <= out && std::fs::file_size(queue::run_path(l.state.clone(), leader.clone(), "err")) <= err;
+        if result >= 0 && all_shown {
             queue::event(l.state.clone(), "finished", format!("\"ticket\": {}, \"project\": {}, \"exit\": {}, \"duration\": 0, \"waited\": {}, \"shared_with\": {}",
                 os::quote(l.ticket.id.clone()), os::quote(l.keys.label.clone()), result, os::fixed(os::now() - l.ticket.created, 3), os::quote(leader)));
             return result;
@@ -205,7 +207,7 @@ fn report_command(kind: String, rest: Vec<String>) -> i32 {
         let mut value = String::new();
         let is_since = kind == "stats" && (rest[i] == "--since" || rest[i].starts_with("--since="));
         if rest[i] == "--json" { as_json = true; }
-        else if rest[i] == "-h" || rest[i] == "--help" { println!("{}", cli::usage()); return 0; }
+        else if rest[i] == "-h" || rest[i] == "--help" { print!("{}", cli::command_help(kind)); return 0; }
         else if is_since {
             if rest[i] == "--since" {
                 i = i + 1;
@@ -230,6 +232,7 @@ fn report_command(kind: String, rest: Vec<String>) -> i32 {
 }
 
 fn main() {
+    os::begin();
     let all = std::env::args();
     let mut argv: Vec<String> = Vec::new();
     let mut i: usize = 1;

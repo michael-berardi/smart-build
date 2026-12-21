@@ -100,6 +100,22 @@ out=$(install_to "$W" SMART_BUILD_HOME="$WEIRD/tool" SMART_BUILD_BIN_DIR="$WEIRD
 has "$out" "alone: it was not written by this installer" "no notice for a foreign launcher"
 [ "$("$WEIRD/bin/smart-build")" = "mine" ] || fail "a foreign launcher was overwritten"
 
+say "== macOS: a path the shell would expand; an install that cannot finish leaves the earlier version"
+D="$WORK/home-dollar"; mkdir -p "$D"; DOLLAR="$D/my\$dir's \"\`q\`"
+out=$(install_to "$D" SMART_BUILD_HOME="$DOLLAR/tool" SMART_BUILD_BIN_DIR="$DOLLAR/bin") || fail "install under a path with \$ and quotes failed: $out"
+[ "$("$DOLLAR/bin/smart-build" --version)" = "smart-build $VERSION" ] || fail "the launcher is broken under a path with \$ and quotes"
+before=$(ls -i "$DOLLAR/tool/bin/smart-build")
+chmod 555 "$DOLLAR/bin"
+if out=$(install_to "$D" SMART_BUILD_HOME="$DOLLAR/tool" SMART_BUILD_BIN_DIR="$DOLLAR/bin"); then chmod 755 "$DOLLAR/bin"; fail "an install without a launcher reported success: $out"; fi
+chmod 755 "$DOLLAR/bin"
+has "$out" "the earlier state is back" "a failed install did not say what it left"
+[ "$(ls -i "$DOLLAR/tool/bin/smart-build")" = "$before" ] || fail "a failed install did not restore the earlier program"
+[ "$(find "$DOLLAR/tool" -type f | wc -l | tr -d ' ')" = 1 ] || fail "a failed install left files behind: $(find "$DOLLAR/tool" -type f)"
+N="$WORK/home-none"; mkdir -p "$N/bin"; chmod 555 "$N/bin"
+if out=$(install_to "$N" SMART_BUILD_BIN_DIR="$N/bin"); then chmod 755 "$N/bin"; fail "a first install without a launcher reported success: $out"; fi
+chmod 755 "$N/bin"
+[ ! -e "$N/.smart-build/bin/smart-build" ] || fail "a failed first install left its program behind"
+
 say "== macOS: corrupted, unlisted and wrong-version downloads change nothing"
 B="$WORK/home-bad"; mkdir -p "$B"
 if out=$(install_to "$B" SMART_BUILD_RELEASE_BASE="$BASE_BAD"); then fail "a corrupted program was accepted"; fi
@@ -130,6 +146,12 @@ for launcher in "$O/custom-launcher" "$OSB" "$O/.local/bin/smart-build"; do
   [ "$("$launcher" --version)" = "smart-build $OLD" ] || fail "$launcher does not lead back to $OLD"
 done
 old_env "$OSB" -q -- true || fail "$OLD does not build after a rollback"
+chmod 555 "$O/mybin"
+if out=$(install_to "$O" SMART_BUILD_BIN_DIR="$O/mybin"); then chmod 755 "$O/mybin"; fail "an upgrade without a launcher reported success: $out"; fi
+chmod 755 "$O/mybin"
+for launcher in "$O/custom-launcher" "$OSB"; do
+  [ "$("$launcher" --version)" = "smart-build $OLD" ] || fail "a failed upgrade did not leave $OLD in place for $launcher"
+done
 out=$(old_env "$OSB" update </dev/null 2>&1) || fail "$OLD could not update itself again: $out"
 old_env "$OSB" -q -- true || fail "$VERSION does not build after the upgrade"
 [ ! -e "$OT/venv.previous" ] || fail "the 0.x copy outlived the first build"

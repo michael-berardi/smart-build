@@ -20,6 +20,12 @@ extern "C" {
     #[axiom] pub fn sb_unlink(path: String);
     #[axiom] pub fn sb_mtime_ns(path: String) -> i64;
     #[axiom] pub fn sb_mkdir_private(path: String) -> i64;
+    #[axiom] pub fn sb_mkdir_new(path: String) -> bool;
+    #[axiom] pub fn sb_lock_stem(name: String) -> String;
+    #[axiom] pub fn sb_begin();
+    #[axiom] pub fn sb_unreplaced() -> bool;
+    #[axiom] pub fn sb_readable(text: String) -> String;
+    #[axiom] pub fn sb_json_readable(text: String) -> String;
     #[axiom] pub fn sb_dir_trust(path: String) -> i64;
     #[axiom] pub fn sb_mode(path: String) -> i64;
     #[axiom] pub fn sb_real_directory(path: String) -> String;
@@ -70,6 +76,12 @@ pub fn append_private(path: String, text: String) -> bool { unsafe { sb_append_p
 pub fn unlink(path: String) { unsafe { sb_unlink(path); } }
 pub fn mtime_ns(path: String) -> i64 { unsafe { sb_mtime_ns(path) } }
 pub fn mkdir_private(path: String) -> i64 { unsafe { sb_mkdir_private(path) } }
+pub fn mkdir_new(path: String) -> bool { unsafe { sb_mkdir_new(path) } }
+pub fn lock_stem(name: String) -> String { unsafe { sb_lock_stem(name) } }
+pub fn begin() { unsafe { sb_begin(); } }
+pub fn unreplaced() -> bool { unsafe { sb_unreplaced() } }
+pub fn readable(text: String) -> String { unsafe { sb_readable(text) } }
+pub fn json_readable(text: String) -> String { unsafe { sb_json_readable(text) } }
 pub fn dir_trust(path: String) -> i64 { unsafe { sb_dir_trust(path) } }
 pub fn mode(path: String) -> i64 { unsafe { sb_mode(path) } }
 pub fn real_directory(path: String) -> String { unsafe { sb_real_directory(path) } }

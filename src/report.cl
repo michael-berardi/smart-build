@@ -82,7 +82,7 @@ pub fn stats(state: String, as_json: bool, since: f64) -> i32 {
         let lines = if raw.is_ok() { raw.unwrap().split("\n") } else { "".split("\n") };
         let mut i: usize = 0;
         while i < lines.len() {
-            let parsed = std::json::parse(lines[i].clone());
+            let parsed = std::json::parse(os::json_readable(lines[i].clone()));
             i = i + 1;
             if parsed.is_ok() {
                 let e: Json = parsed.unwrap();
