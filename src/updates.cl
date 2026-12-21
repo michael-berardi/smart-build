@@ -319,11 +319,13 @@ pub fn command(words: Vec<String>) -> i32 {
         else { list.push(words[i].clone()); }
         i = i + 1;
     }
-    let verb = if list.len() > 0 { list[0].clone() } else { "" };
+    let typed: String = if list.len() > 0 { list[0].clone() } else { "" };
+    let verb = if typed == "" { "" } else { cli::report_option("update", typed.clone()) };
     let value = if list.len() > 1 { list[1].clone() } else { "" };
     let takes = verb == "--auto" || verb == "--checks";
-    if verb == "-h" || verb == "--help" { print!("{}", cli::command_help("update")); return 0; }
-    if verb != "" && !takes && verb != "--check" && verb != "--skip" && verb != "--rollback" { return update_usage(format!("unrecognized arguments: {}", verb)); }
+    if verb == "?" { return update_usage(format!("ambiguous option: {}", typed)); }
+    if verb == "--help" { print!("{}", cli::command_help("update")); return 0; }
+    if verb == "" && list.len() > 0 { return update_usage(format!("unrecognized arguments: {}", typed)); }
     if list.len() > (if takes { 2 } else { 1 }) { return update_usage("only one action at a time"); }
     if takes && value != "on" && value != "off" && !(verb == "--auto" && value == "status") { return update_usage(format!("argument {}: invalid choice: '{}'", verb, value)); }
     let current = cli::version();

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unittest
 from pathlib import Path
 
 from test_smart_build import COMMAND, Harness, _alive, queue
@@ -164,6 +165,16 @@ class Output(Harness):
         self.procs.append(proc)
         self.assertEqual(proc.wait(20), 124)
         self.assertLess(time.monotonic() - began, 10)
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
+    def test_an_error_before_the_start_does_not_keep_the_turn(self) -> None:
+        self.run_cli("-q", "--", "true")
+        (self.state / "runs").chmod(0o500)
+        _, err = self.full_pipe()
+        proc = subprocess.Popen([*COMMAND, "-q", "--coalesce", "--", "true"], cwd=self.work, env=self.env(), stdout=subprocess.DEVNULL, stderr=err)
+        self.procs.append(proc)
+        self.assertEqual(proc.wait(10), 126)
+        self.assertEqual(self.run_cli("-q", "--no-wait", "--", "true").returncode, 0)
 
     def shared_pair(self, script: str, *follower: str, limit: tuple[str, ...] = ()) -> tuple[subprocess.Popen, subprocess.Popen]:
         """A build and one that shares it, both started as soon as the blocker before them ends."""
@@ -342,10 +353,11 @@ class CommandLine(Harness):
         self.assertEqual(holder.wait(30), 0)
 
     def test_values_and_short_names_that_0x_took(self) -> None:
-        for args in (("--project", "-14", "--", "true"), ("--slots", "+2", "--", "true"), ("--weight=+1", "--", "true"), ("status", "--js"), ("stats", "--sin", "5"), ("stats", "--since=5", "--j")):
+        for args in (("--project", "-14", "--", "true"), ("--slots", "+2", "--", "true"), ("--weight=+1", "--", "true"), ("status", "--js"), ("stats", "--sin", "5"), ("stats", "--since=5", "--j"),
+                     ("--slots", "0_2", "--", "true"), ("--slots", "0000000000000000001", "--", "true"), ("--project", "-some name", "--", "true"), ("update", "--au", "status"), ("update", "--au=off")):
             done = self.run_cli(*args)
             self.assertEqual(done.returncode, 0, f"{args}: {done.stderr}")
-        for args in (("--slots", "-2", "--", "true"), ("--project", "-x", "--", "true"), ("status", "--since", "5"), ("status", "--json=1"), ("stats", "--")):
+        for args in (("--slots", "-2", "--", "true"), ("--project", "-x", "--", "true"), ("status", "--since", "5"), ("status", "--json=1"), ("stats", "--"), ("update", "--chec"), ("update", "--no"), ("--slots", "1__2", "--", "true"), ("--slots", "_1", "--", "true")):
             self.assertEqual(self.run_cli(*args).returncode, 2, args)
 
     def test_text_without_an_interpreter_line_is_not_run(self) -> None:

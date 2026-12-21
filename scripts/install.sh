@@ -43,12 +43,21 @@ lock() {
   waited=0
   until ln -s "$$" "$LOCK" 2>/dev/null; do
     other=$(holder) || other=""
-    if [ -n "$other" ] && ! kill -0 "$other" 2>/dev/null; then rm -f "$LOCK"; continue; fi
+    if [ -n "$other" ] && ! kill -0 "$other" 2>/dev/null; then
+      # Only one install at a time may remove the lock of that process, and only if it is still that one.
+      BREAK="$LOCK.$other"
+      if ln -s "$$" "$BREAK" 2>/dev/null; then
+        if [ "$(holder)" = "$other" ]; then rm -f "$LOCK"; fi
+        rm -f "$BREAK"; BREAK=""
+        continue
+      fi
+      BREAK=""
+    fi
     if [ "$waited" -eq 1 ]; then
       [ -n "$other" ] || die "cannot write to $HOME_DIR"
       say "Waiting for another install to end (process $other)..."
     fi
-    [ "$waited" -lt 60 ] || die "another install is running (process $other); try again when it has ended"
+    [ "$waited" -lt 60 ] || die "another install is running (process $other); try again when it has ended. If there is none, remove $LOCK*"
     waited=$((waited + 1)); sleep 1
   done
 }
@@ -83,13 +92,15 @@ leave() {
   trap '' HUP INT TERM
   set +e
   status=$1
+  if [ -n "$BREAK" ] && [ "$(readlink "$BREAK" 2>/dev/null)" = "$$" ]; then rm -f "$BREAK"; fi
   if [ -n "$LOCK" ] && [ "$(holder)" = "$$" ]; then
     if [ -n "$PROGRAM" ]; then
       if [ -n "$DONE" ] && ! finish; then
         warn "cannot keep the earlier version for --rollback"
         DONE=""; status=1
       fi
-      [ -n "$DONE" ] || undo
+      # Stopped after the switch, while saying so: the new version is in place, and that is what the status tells.
+      if [ -n "$DONE" ]; then status=0; else undo; fi
       rm -f "$STAGED" "$SHIM_NEW" "$OLD"
       rm -rf "$VENV.new"
     fi
@@ -110,7 +121,7 @@ main() {
       esac ;;
     *) die "runs on macOS and Linux, not $(uname -s); on Windows use WSL" ;;
   esac
-  LOCK=""; PROGRAM=""; PROGRAM_CHANGED=""; SHIM_CHANGED=""; DONE=""; OWN_TMP=""
+  LOCK=""; BREAK=""; PROGRAM=""; PROGRAM_CHANGED=""; SHIM_CHANGED=""; DONE=""; OWN_TMP=""
   # The name is known before the folder exists, so there is no moment at which it could be left behind.
   TMP="${TMPDIR:-/tmp}/smart-build-install.$$.$(date +%s)"
   trap 'leave $?' EXIT
@@ -145,7 +156,9 @@ main() {
   OLD="$HOME_DIR/bin/smart-build.old.$$"
   STALE="$VENV.previous.old.$$"
   LOCK="$HOME_DIR/.installing"
-  [ ! -d "$HOME_DIR/bin/smart-build" ] || die "$HOME_DIR/bin/smart-build is a folder; move it away and run this again"
+  for place in "$HOME_DIR/bin/smart-build" "$HOME_DIR/bin/smart-build.previous"; do
+    [ ! -d "$place" ] || die "$place is a folder; move it away and run this again"
+  done
   lock
   PROGRAM="$HOME_DIR/bin/smart-build"
   # Stage on the final file system and prove the program runs here before the old one is touched.

@@ -62,11 +62,13 @@ pub fn size(raw: String) -> i64 {
     }
     -1
 }
-/// A whole number of 1 or more, or -1.
+/// A whole number of 1 or more, or -1. As in 0.x also with a "+", zeros in front, or a "_" between digits.
 pub fn positive(raw: String) -> i64 {
     let given = raw.trim();
-    let t = if given.starts_with("+") { given.slice(1, given.len()) } else { given };
-    if t.len() > 15 || !std::regex::is_match("^[0-9]+$", t.clone()) { return -1; }
+    if !std::regex::is_match("^\\+?[0-9]+(_[0-9]+)*$", given.clone()) { return -1; }
+    let mut t = given.replace("+", "").replace("_", "");
+    while t.len() > 1 && t.starts_with("0") { t = t.slice(1, t.len()); }
+    if t.len() > 15 { return -1; }
     let n: i64 = t.parse_i64().unwrap_or(-1);
     if n < 1 { return -1; }
     n
@@ -103,11 +105,12 @@ pub struct Options {
 fn long_option(name: String) -> String {
     among(name, "--help --version --project --cwd --slots --weight --jobs --memory-floor --coalesce --timeout --max-wait --no-wait --grace --dry-run --quiet")
 }
-/// The same for `status` and `stats`.
+/// The same for `status`, `stats` and `update`.
 pub fn report_option(kind: String, typed: String) -> String {
     if typed == "-h" { return "--help"; }
     if !typed.starts_with("--") || typed == "--" { return ""; }
-    if kind == "stats" { among(typed, "--help --json --since") } else { among(typed, "--help --json") }
+    if kind == "update" { among(typed, "--help --check --skip --rollback --auto --checks") }
+    else if kind == "stats" { among(typed, "--help --json --since") } else { among(typed, "--help --json") }
 }
 fn among(name: String, options: String) -> String {
     let known = options.split(" ");
@@ -157,8 +160,8 @@ pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
             let mut value = String::new();
             if eq >= 0 { value = word.slice((eq as usize) + 1, word.len()); }
             else {
-                // A negative number is a value, anything else with a "-" the next option.
-                if i >= argv.len() || (argv[i].starts_with("-") && argv[i].len() > 1 && !std::regex::is_match("^-([0-9]+|[0-9]*\\.[0-9]+)$", argv[i].clone())) { return Err(format!("argument {}: expected one argument", name)); }
+                // A negative number and words with a space are a value, anything else with a "-" the next option.
+                if i >= argv.len() || (argv[i].starts_with("-") && argv[i].len() > 1 && !argv[i].contains(" ") && !std::regex::is_match("^-([0-9]+|[0-9]*\\.[0-9]+)$", argv[i].clone())) { return Err(format!("argument {}: expected one argument", name)); }
                 value = argv[i].clone();
                 i = i + 1;
             }

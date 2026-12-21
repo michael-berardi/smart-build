@@ -118,7 +118,7 @@ class Interrupted(unittest.TestCase):
             seen = (machine.version(machine.launcher), machine.version(machine.program), machine.debris())
             shutil.rmtree(self.tmp / f"{line}-{before}-{how[:4].strip()}")
             old_program = None if before in ("none", "0.x") else machine.before
-            good = [(self.new, self.new, [])] + ([(machine.before, old_program, [])] if done.returncode else [])  # 0: never got there
+            good = [(machine.before, old_program, [])] if done.returncode else [(self.new, self.new, [])]  # the status tells which
             return "" if seen in good else f"{before}, {how!r} before line {line + 1} {SCRIPT[line].strip()[:60]!r}: exit {done.returncode}, {seen}, {done.stderr[-200:]}"
 
         jobs = [(line, before, how) for line in self.points() for before in ("none", "0.x", "0.x after a rollback", "1.x") for how in ("kill -TERM $$", "false")]
@@ -156,10 +156,34 @@ class Interrupted(unittest.TestCase):
         machine, done = self.install("1.x", SCRIPT, "left", prepare=lambda m: (m.home / ".installing").symlink_to(str(gone.pid)))
         self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris()), (0, self.new, []), done.stderr)
 
+    def test_two_that_find_a_left_lock_still_take_turns(self) -> None:
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        found = next(i for i, line in enumerate(SCRIPT) if line.strip() == 'BREAK="$LOCK.$other"')
+        locked = next(i for i, line in enumerate(SCRIPT) if line == "  lock\n") + 1
+        for shell in filter(shutil.which, ("sh", "dash")):
+            folder = self.tmp / f"left-two-{shell}"
+            folder.mkdir()
+            machine = Machine(folder, "1.x")
+            (machine.home / ".installing").symlink_to(str(gone.pid))
+            log = folder / "log"
+            env = {**os.environ, "HOME": str(folder), "SMART_BUILD_HOME": str(machine.home), "SMART_BUILD_BIN_DIR": str(machine.bin), "SMART_BUILD_RELEASE_BASE": self.base, "TMPDIR": str(machine.scratch)}
+            busy = [f'  echo in >> "{log}"; sleep 1; echo out >> "{log}"\n']
+            (folder / "first.sh").write_text("".join([*SCRIPT[:found], f'      : > "{folder}/ready"; sleep 1\n', *SCRIPT[found:locked], *busy, *SCRIPT[locked:]]))
+            (folder / "second.sh").write_text("".join([*SCRIPT[:locked], *busy, *SCRIPT[locked:]]))
+            first = subprocess.Popen([shell, str(folder / "first.sh")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not (folder / "ready").exists():
+                time.sleep(0.02)
+            second = subprocess.run([shell, str(folder / "second.sh")], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual((first.wait(60), second.returncode, log.read_text().split()), (0, 0, ["in", "out", "in", "out"]), second.stderr)
+            self.assertEqual((machine.version(machine.launcher), machine.debris()), (self.new, []))
+
     def test_a_folder_where_the_program_goes_is_refused(self) -> None:
-        machine, done = self.install("0.x", SCRIPT, "folder", prepare=lambda m: (m.home / "bin" / "smart-build").mkdir(parents=True))
-        self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris(), list(machine.program.iterdir())), (1, "0.4.0", [], []))
-        self.assertIn("is a folder", done.stderr)
+        for name in ("smart-build", "smart-build.previous"):
+            folder = lambda m: m.home / "bin" / name  # noqa: B023, E731 - used within the turn of the loop
+            machine, done = self.install("0.x", SCRIPT, f"folder-{name}", prepare=lambda m: folder(m).mkdir(parents=True))
+            self.assertEqual((done.returncode, machine.version(machine.launcher), machine.debris(), list(folder(machine).iterdir())), (1, "0.4.0", [], []))
+            self.assertIn("is a folder", done.stderr)
 
     @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
     def test_an_older_copy_that_cannot_be_removed(self) -> None:

@@ -123,7 +123,8 @@ others run it themselves, and say so on stderr when they had already printed par
 separately.
 
 With `--coalesce`, every build's output goes through a pipe and its stdin is closed, even when nobody joins it,
-because a later caller may still join. (A call nested inside another build is never shared and keeps both.) Programs that color only on a terminal print plain text, and the build cannot
+because a later caller may still join. (Two exceptions keep both: a call nested
+inside another build, and a caller that runs a build itself after the one it shared stopped.) Programs that color only on a terminal print plain text, and the build cannot
 prompt. Leave it off for interactive work. If the command leaves something running that still writes to its output,
 the build keeps its turn and waits for that output, but for no longer than ten seconds or the `--timeout`.
 

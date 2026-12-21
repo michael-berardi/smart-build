@@ -706,6 +706,15 @@ static int controlling_tty(void) {
     if (ttyname_r(0, in, sizeof in) != 0 || ttyname_r(1, out, sizeof out) != 0 || strcmp(in, out) != 0) return -1;
     return 0;
 }
+/* The command could not be started. */
+static bool not_started(const char *what, const char *path, int error) {
+    char said[PATH_MAX + 256];
+    int n = snprintf(said, sizeof said, "smart-build: cannot %s%s%s: %s\n", what, path ? " " : "", path ? path : "", strerror(error));
+    note(said, n < (int)sizeof said ? (size_t)n : sizeof said - 1);
+    outcome.exit_code = first_signal ? 128 + first_signal : 126;
+    outcome.signal = first_signal;
+    return false;
+}
 static void begin_stop(pid_t group, int sig) { killpg(group, sig); if (sig != SIGHUP) killpg(group, SIGCONT); }
 
 /* Runs the pushed arguments in cwd. timeout < 0 is none; empty log paths mean the command keeps our streams. */
@@ -720,14 +729,14 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
         char *p = cstr(i ? err_log : out_log);
         logs[i] = open(p, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (logs[i] < 0 || pipe(pipes[i]) != 0) {
-            fprintf(stderr, "smart-build: cannot open the shared output %s: %s\n", p, strerror(errno));
-            free(p); free(dir); outcome.exit_code = 126; return false;
+            not_started("open the shared output", p, errno);
+            free(p); free(dir); return false;
         }
         free(p);
     }
     if (pipe(watch) != 0 || (wake[0] < 0 && !open_wake())) {
-        fprintf(stderr, "smart-build: cannot start the command guard: %s\n", strerror(errno));
-        free(dir); outcome.exit_code = 126; return false;
+        free(dir);
+        return not_started("start the command guard", NULL, errno);
     }
     fcntl(watch[1], F_SETFD, FD_CLOEXEC);
     sb_catch_signals();
@@ -753,8 +762,7 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
     close(watch[0]);
     if (group < 0) {
         close(watch[1]);
-        fprintf(stderr, "smart-build: cannot start the command guard: %s\n", strerror(fork_error));
-        outcome.exit_code = 126; return false;
+        return not_started("start the command guard", NULL, fork_error);
     }
     setpgid(group, group);  /* closes the race with the child's own setpgid */
     if (logged) for (int i = 0; i < 2; i++) close(pipes[i][1]);
