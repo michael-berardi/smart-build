@@ -789,9 +789,11 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
     (void)!write(watch[1], "g", 1);  /* the command starts only now, once the terminal is its own */
 
     /* A slow reader of our output must not hold up the time limit, a signal or the other stream, so nothing here blocks:
-     * each stream is read again only once what it gave before has been passed on. When the command has ended, the pipes are
-     * emptied into the logs whether or not the reader keeps up; sb_show_rest() delivers what is behind. */
-    static char pending[2][65536]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
+     * up to 1 MiB of each stream waits for its reader, and only then does the command wait too. (An old shell gives up a write
+     * to a full pipe when a signal cuts it short, so the pipe is emptied without delay.) When the command has ended, the pipes
+     * are emptied into the logs whether or not the reader keeps up; sb_show_rest() delivers what is behind. */
+    enum { WAITING = 1 << 20, AT_ONCE = 65536 };
+    static char pending[2][WAITING]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
     bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true }, late[2] = { false, false }, log_ok[2] = { logged, logged };
     double kill_at = 0, drain_until = 0;
     int status = 0;
@@ -855,23 +857,31 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
         if (!exited && timeout >= 0 && !stopping) wait = started + timeout - now;
         if (!exited && stopping && !killed) wait = kill_at - now;
         int ms = wait < 0 ? -1 : wait > 3600 ? 3600000 : (int)(wait * 1000) + 1;
-        struct pollfd fds[3] = { { wake[0], POLLIN, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
+        struct pollfd fds[5] = { { wake[0], POLLIN, 0 }, { -1, 0, 0 }, { -1, 0, 0 }, { -1, 0, 0 }, { -1, 0, 0 } };
         for (int i = 0; i < 2; i++) {
             if (left[i]) fds[i + 1] = (struct pollfd){ i + 1, POLLOUT, 0 };
-            else if (open_out[i]) fds[i + 1] = (struct pollfd){ pipes[i][0], POLLIN, 0 };
+            if (!open_out[i] || left[i] > WAITING - AT_ONCE) continue;
+            fds[i + 3] = (struct pollfd){ pipes[i][0], POLLIN, 0 };
+            if (!left[i]) from[i] = 0;
+            if (from[i] + left[i] > WAITING - AT_ONCE) { memmove(pending[i], pending[i] + from[i], left[i]); from[i] = 0; }
         }
-        if (poll(fds, 3, ms) <= 0) continue;
+        if (poll(fds, 5, ms) <= 0) continue;
         if (fds[0].revents) drain_wake();
-        for (int i = 0; i < 2; i++) if (fds[i + 1].revents) {
-            if (left[i]) {
-                ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
-                if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
-                continue;
-            }
-            ssize_t n = read(pipes[i][0], pending[i], sizeof pending[i]);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { open_out[i] = false; continue; }
-            if (log_ok[i] && write_all(logs[i], pending[i], (size_t)n)) rest[i].logged += n;
+        /* Both pipes, one right after the other: when one is empty again, what wrote to it may end and so interrupt what still
+         * waits to write to the other. */
+        char *came[2] = { NULL, NULL }; ssize_t size[2] = { 0, 0 };
+        for (int i = 0; i < 2; i++) if (fds[i + 3].revents) {
+            came[i] = pending[i] + from[i] + left[i];
+            size[i] = read(pipes[i][0], came[i], AT_ONCE);
+            if (size[i] == 0 || (size[i] < 0 && errno != EINTR)) open_out[i] = false;
+        }
+        for (int i = 0; i < 2; i++) if (fds[i + 1].revents && left[i] && size[i] <= 0) {
+            ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
+            if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
+        }
+        for (int i = 0; i < 2; i++) if (size[i] > 0) {
+            ssize_t n = size[i];
+            if (log_ok[i] && write_all(logs[i], came[i], (size_t)n)) rest[i].logged += n;
             else if (log_ok[i]) {  /* from here on only our own reader gets this stream; whoever shares the build runs it again */
                 log_ok[i] = false;
                 if (!outcome.log_failed) {
@@ -881,9 +891,11 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
                 outcome.log_failed = true;
             }
             if (!sink_ok[i]) continue;
-            if (late[i]) { if (!log_ok[i]) keep_more(i, pending[i], (size_t)n); continue; }
-            from[i] = 0; left[i] = (size_t)n;
-            for (struct pollfd out = { i + 1, POLLOUT, 0 }; exited && left[i] && poll(&out, 1, 0) > 0;) {
+            if (late[i]) { if (!log_ok[i]) keep_more(i, came[i], (size_t)n); continue; }
+            left[i] += (size_t)n;
+            /* While the command runs, back to its pipes before long. */
+            struct pollfd out = { i + 1, POLLOUT, 0 };
+            for (int turn = 0; left[i] && (exited || turn < 16) && poll(&out, 1, 0) > 0; turn++) {
                 ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
                 if (w < 0) { sink_ok[i] = false; left[i] = 0; } else { from[i] += (size_t)w; left[i] -= (size_t)w; rest[i].shown += w; }
             }
