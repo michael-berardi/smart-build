@@ -130,7 +130,7 @@ int64_t sb_seq_read(int64_t fd) {
     char *s = raw;
     while (*s == ' ' || *s == '\n' || *s == '\t' || *s == '\r') s++;
     size_t len = strcspn(s, " \n\t\r");
-    if (len == 0 || len > 18 || strspn(s, "0123456789") != len || s[len + strspn(s + len, " \n\t\r")]) return -1;
+    if (len == 0 || len > 17 || strspn(s, "0123456789") != len || s[len + strspn(s + len, " \n\t\r")]) return -1;
     return strtoll(s, NULL, 10);
 }
 bool sb_seq_write_close(int64_t fd, int64_t value) {
@@ -403,6 +403,24 @@ static void note(const char *text, size_t n) {
     }
 }
 void sb_note(ClackString text) { fflush(NULL); note(text.data, text.len); }
+/* A message without which the output would be misread: a reader that has paused still gets it. 0 when it was taken or the
+ * reader is gone, 1 at the deadline (below 0: none), 2 on a stop signal. */
+int64_t sb_note_until(ClackString text, double deadline) {
+    fflush(NULL);
+    for (size_t at = 0; at < text.len;) {
+        struct pollfd fds[2] = { { wake[0], POLLIN, 0 }, { 2, POLLOUT, 0 } };
+        if (first_signal) return 2;
+        double left = deadline < 0 ? 3600 : deadline - sb_mono();
+        if (left <= 0) return 1;
+        if (poll(fds, 2, left > 0.5 ? 500 : (int)(left * 1000) + 1) <= 0) continue;
+        if (fds[0].revents) drain_wake();
+        if (!fds[1].revents) continue;
+        ssize_t w = sink_some(2, text.data + at, text.len - at);
+        if (w < 0) return 0;
+        at += (size_t)w;
+    }
+    return 0;
+}
 /* Copies path from offset to stdout (1) or stderr (2) until its end, a stop signal, or a reader that takes nothing for a
  * tenth of a second, and for no longer than that at a time, so the caller can look at its limits. The new offset, or -1 when there is no file. What a closed reader cannot get counts as copied. */
 int64_t sb_replay(ClackString path, int64_t offset, int64_t sink) {

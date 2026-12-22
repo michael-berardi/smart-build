@@ -173,7 +173,7 @@ pub fn parse_options(argv: Vec<String>) -> Result<Options, String> {
                 if name == "--slots" { o.slots = n; } else { o.weight = n; }
             }
             else if name == "--jobs" {
-                if value != "auto" && value != "off" && positive(value.clone()) < 0 { return Err(format!("argument --jobs: --jobs takes auto, off or a number, not '{}'", value)); }
+                if value != "auto" && value != "off" && (positive(value.clone()) < 0 || !std::regex::is_match("^[0-9]+$", value.clone())) { return Err(format!("argument --jobs: --jobs takes auto, off or a number, not '{}'", value)); }
                 o.jobs = value;
             }
             else if name == "--memory-floor" {

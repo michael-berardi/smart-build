@@ -634,7 +634,7 @@ class LeaseTests(Harness):
 
     def test_bad_option_values_are_refused_by_name(self):
         for args, text in ((["--slots", "0"], "--slots"), (["--weight", "x"], "--weight"), (["--timeout", "5x"], "--timeout"),
-                           (["--memory-floor", "4Q"], "--memory-floor"), (["--jobs", "many"], "--jobs"), (["--nonsense"], "--nonsense"), (["--slots"], "--slots")):
+                           (["--memory-floor", "4Q"], "--memory-floor"), (["--jobs", "many"], "--jobs"), (["--jobs", "1_2"], "--jobs"), (["--nonsense"], "--nonsense"), (["--slots"], "--slots")):
             result = self.run_cli(*args, "--", "true")
             self.assertEqual(result.returncode, 2, args)
             self.assertIn(text, result.stderr)

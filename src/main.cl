@@ -70,7 +70,12 @@ fn share_result(l: &mut Lease, first: String, timeout: f64) -> i64 {
             if !os::is_locked(format!("{}/tickets/{}.lock", l.state, leader)) {
                 if queue::run_result(l.state.clone(), leader.clone()) < 0 {
                     if out + err == 0 { queue::say(l.quiet, "the build being shared stopped without a result; running it here instead"); }
-                    else { complain("the build being shared stopped without a result; the output so far is incomplete, and starts again from here"); }
+                    else {
+                        let told = os::note_until("smart-build: the build being shared stopped without a result; the output so far is incomplete, and starts again from here",
+                            if timeout >= 0.0 { started + timeout } else { -1.0 });
+                        if told == 2 { return -2; }
+                        if told == 1 { return 124; }
+                    }
                     queue::unfollow(&mut *l);
                     return -1;
                 }

@@ -233,6 +233,27 @@ class Output(Harness):
         self.assertEqual(len(again), 24576 + 49152)
         self.assertIn("the output so far is incomplete, and starts again from here", said)
 
+    def paused_follower(self, *options: str) -> tuple[str, str, int]:
+        """What a follower says whose shared build was stopped while nobody read its full stderr, once somebody does."""
+        once = self.tmp / "once"
+        script = f'echo START; [ -e "{once}" ] || {{ touch "{once}"; head -c 131072 /dev/zero >&2; sleep 20; }}; echo OK'
+        leader, follower = self.shared_pair(script, *options)
+        self.assertEqual((leader.stdout.readline(), follower.stdout.readline()), ("START\n",) * 2)
+        time.sleep(0.5)
+        leader.terminate()
+        leader.communicate(timeout=30)
+        time.sleep(3)
+        return (*follower.communicate(timeout=30), follower.returncode)
+
+    def test_a_paused_reader_still_learns_that_the_output_starts_again(self) -> None:
+        out, err, code = self.paused_follower()
+        self.assertEqual((out, code), ("START\nOK\n", 0))
+        self.assertIn("starts again from here", err)
+
+    def test_a_paused_reader_does_not_suspend_the_time_limit(self) -> None:
+        out, _, code = self.paused_follower("--timeout", "2")
+        self.assertEqual((out, code), ("", 124))
+
     def test_shared_output_in_use_is_never_removed(self) -> None:
         count = self.tmp / "count"
         leader, follower = self.shared_pair(f'echo x >> "{count}"; echo begin; sleep 2; echo finish; echo error >&2; exit 23')
@@ -288,13 +309,13 @@ class State(Harness):
         holder = self.start("-q", "--", *command)
         self.wait_for(lambda: self.tickets(), what="the holder")
         waiters = []
-        for text in (b"1 damaged", b"1\0damaged", b"1\n", b"", b"-5", b"9" * 40):
+        for text in (b"1 damaged", b"1\0damaged", b"1\n", b"", b"-5", b"9" * 40, b"9" * 18):
             (self.state / "sequence").write_bytes(text)
             waiters.append(self.start("-q", "--", "true"))
             self.wait_for(lambda: len(self.tickets()) == 1 + len(waiters), what="the waiter")
-        self.assertEqual([int(t.id[:20]) for t in self.tickets()], list(range(101, 108)))
+        self.assertEqual([int(t.id[:20]) for t in self.tickets()], list(range(101, 109)))
         release.touch()
-        self.assertEqual([p.wait(30) for p in (holder, *waiters)], [0] * 7)
+        self.assertEqual([p.wait(30) for p in (holder, *waiters)], [0] * 8)
 
     def test_a_lost_counter_and_a_foreign_ticket(self) -> None:
         self.run_cli("-q", "--", "true")

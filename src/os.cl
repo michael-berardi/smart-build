@@ -47,6 +47,7 @@ extern "C" {
     #[axiom] pub fn sb_out_timed_out() -> bool;
     #[axiom] pub fn sb_out_log_failed() -> bool;
     #[axiom] pub fn sb_note(text: String);
+    #[axiom] pub fn sb_note_until(text: String, deadline: f64) -> i64;
     #[axiom] pub fn sb_out_duration() -> f64;
     #[axiom] pub fn sb_json_ascii(text: String) -> String;
     #[axiom] pub fn sb_before(a: String, b: String) -> bool;
@@ -107,6 +108,7 @@ pub fn out_child_signal() -> i64 { unsafe { sb_out_child_signal() } }
 pub fn out_timed_out() -> bool { unsafe { sb_out_timed_out() } }
 pub fn out_log_failed() -> bool { unsafe { sb_out_log_failed() } }
 /// A line on stderr. A reader that has stopped reading does not hold it up for more than half a second.
+pub fn note_until(line: String, deadline: f64) -> i64 { unsafe { sb_note_until(format!("{}\n", line), deadline) } }
 pub fn note(line: String) { unsafe { sb_note(format!("{}\n", line)); } }
 pub fn out_duration() -> f64 { unsafe { sb_out_duration() } }
 pub fn quote(text: String) -> String { unsafe { sb_json_ascii(text) } }

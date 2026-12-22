@@ -30,8 +30,9 @@ Unicode tables.)
 - A damaged or reset sequence counter lets no new build pass one that waits.
 - With standard input, output or error closed by the caller, their numbers no longer go to lock files.
 - Two installs of the same folder at once wait for each other.
-- A failed or interrupted install or upgrade puts the earlier version back and leaves no files behind. `smart-build
-  update` passes a stop signal on to the installer and waits for that.
+- A failed or interrupted install or upgrade puts the earlier version back and leaves no files behind. A stop signal
+  that arrives once the new version is in place comes too late to undo it. `smart-build update` passes a stop signal on
+  to the installer and waits for it to end.
 
 ### Removed
 - The Python package, with its `smart_build.queue.Lease` embedding API and the uv and pipx installs. Embed the queue
