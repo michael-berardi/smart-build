@@ -23,7 +23,8 @@ Unicode tables.)
   (`--auth --password=...`).
 - `--coalesce` with a reader that has stopped reading (a paused pager, a full pipe) still honours `--timeout` and stop
   signals at once, and a reader that is only slow receives all output. The turn is given back before the reader has
-  caught up, so a paused reader keeps no other build waiting.
+  caught up, so a paused reader keeps no other build waiting. Up to 1 MiB of each stream waits for the reader before
+  the command has to.
 - Shared output that cannot be written, because the disk is full, is reported, still reaches the build's own caller
   complete, and is never passed off as the whole result to the others: they run the build themselves, and say so when
   they had already printed part of it. Shared output still in use is no longer removed after an hour without a change.

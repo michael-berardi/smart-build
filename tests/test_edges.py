@@ -124,6 +124,22 @@ class Output(Harness):
         self.assertLess(time.monotonic() - began, 3)
         self.wait_for(lambda: not _alive(left), timeout=3, what="the process left behind to end")
 
+    def test_a_command_goes_on_while_its_reader_is_behind(self) -> None:
+        """Up to 1 MiB of each stream waits for the reader, so the command's own writes are not held up."""
+        done = self.tmp / "done"
+        writes = "import os; [os.write(fd, bytes([97 + i]) * 65536) for i in range(10) for fd in (1, 2)]"
+        script = f'"{sys.executable}" -c "{writes}" && echo yes > "{done}"; sleep 3'
+        proc = subprocess.Popen([*COMMAND, "-q", "--coalesce", "--", "sh", "-c", script], cwd=self.work, env=self.env(),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.kill)
+        end = time.monotonic() + 2.5
+        while not done.exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(done.exists(), "the command waited for the reader")
+        out, err = proc.communicate(timeout=30)
+        whole = b"".join(bytes([97 + i]) * 65536 for i in range(10))
+        self.assertEqual((out == whole, err == whole, proc.returncode), (True, True, 0))
+
     def test_a_slow_reader_gets_everything(self) -> None:
         proc = self.start("--coalesce", "-q", "--", sys.executable, "-c", self.WRITER, "0")
         time.sleep(6)  # longer than the time allowed for pipes that something else holds open
