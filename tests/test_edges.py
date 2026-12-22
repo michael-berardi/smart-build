@@ -131,7 +131,7 @@ class Output(Harness):
         script = f'"{sys.executable}" -c "{writes}" && echo yes > "{done}"; sleep 3'
         proc = subprocess.Popen([*COMMAND, "-q", "--coalesce", "--", "sh", "-c", script], cwd=self.work, env=self.env(),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(proc.kill)
+        self.procs.append(proc)
         end = time.monotonic() + 2.5
         while not done.exists() and time.monotonic() < end:
             time.sleep(0.02)

@@ -792,8 +792,8 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
      * up to 1 MiB of each stream waits for its reader, and only then does the command wait too. (An old shell gives up a write
      * to a full pipe when a signal cuts it short, so the pipe is emptied without delay.) When the command has ended, the pipes
      * are emptied into the logs whether or not the reader keeps up; sb_show_rest() delivers what is behind. */
-    enum { WAITING = 1 << 20, AT_ONCE = 65536 };
-    static char pending[2][WAITING]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
+    enum { WAITING = 1 << 20, AT_ONCE = 65536, ROOM = 2 * WAITING };  /* twice the room, so it is moved to the front once per MiB */
+    static char pending[2][ROOM]; size_t from[2] = { 0, 0 }, left[2] = { 0, 0 };
     bool stopping = false, killed = false, exited = false, open_out[2] = { logged, logged }, sink_ok[2] = { true, true }, late[2] = { false, false }, log_ok[2] = { logged, logged };
     double kill_at = 0, drain_until = 0;
     int status = 0;
@@ -863,7 +863,7 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
             if (!open_out[i] || left[i] > WAITING - AT_ONCE) continue;
             fds[i + 3] = (struct pollfd){ pipes[i][0], POLLIN, 0 };
             if (!left[i]) from[i] = 0;
-            if (from[i] + left[i] > WAITING - AT_ONCE) { memmove(pending[i], pending[i] + from[i], left[i]); from[i] = 0; }
+            if (from[i] + left[i] > ROOM - AT_ONCE) { memmove(pending[i], pending[i] + from[i], left[i]); from[i] = 0; }
         }
         if (poll(fds, 5, ms) <= 0) continue;
         if (fds[0].revents) drain_wake();
@@ -893,7 +893,7 @@ bool sb_run(ClackString cwd, double timeout, double grace, ClackString out_log, 
             if (!sink_ok[i]) continue;
             if (late[i]) { if (!log_ok[i]) keep_more(i, came[i], (size_t)n); continue; }
             left[i] += (size_t)n;
-            /* While the command runs, back to its pipes before long. */
+            /* While the command runs, back to its pipes before long: they are what it may be waiting for. */
             struct pollfd out = { i + 1, POLLOUT, 0 };
             for (int turn = 0; left[i] && (exited || turn < 16) && poll(&out, 1, 0) > 0; turn++) {
                 ssize_t w = sink_some(i + 1, pending[i] + from[i], left[i]);
