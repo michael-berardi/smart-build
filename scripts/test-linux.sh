@@ -18,7 +18,7 @@ fi
 for image in python:3.10-slim python:3.13-slim; do
   echo "== $image"
   # The sources go in through stdin, so this works whatever folders the Docker VM shares.
-  # README.md, docs, skills and bench come along because tests/test_neutrality.py scans them.
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$root" -cf - src tests README.md docs skills bench | docker run --rm -i "$image" sh -c \
+  # scripts comes along for tests/test_installer.py; README.md, docs, skills and bench because tests/test_neutrality.py scans them.
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$root" -cf - src tests scripts README.md docs skills bench | docker run --rm -i "$image" sh -c \
     'mkdir /w && tar -xf - -C /w && cd /w && python3 -W error::ResourceWarning -m unittest discover -s tests'
 done

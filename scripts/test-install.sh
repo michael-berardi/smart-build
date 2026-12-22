@@ -169,7 +169,7 @@ for arch in arm64 amd64; do
   '
   docker run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT:/src:ro" python:3.13-slim-bookworm sh -euc '
     (apt-get update -qq && apt-get install -y -qq curl git procps) >/dev/null 2>&1
-    useradd -m tester; cp -R /src/tests /src/src /src/c /src/README.md /src/PRIVACY.md /src/docs /src/skills /src/bench /src/packaging /home/tester/
+    useradd -m tester; cp -R /src/tests /src/src /src/c /src/README.md /src/PRIVACY.md /src/docs /src/skills /src/bench /src/packaging /src/scripts /home/tester/
     chown -R tester /home/tester; cd /home/tester
     su tester -c "SMART_BUILD_RELEASE_BASE=file:///www/good sh /src/scripts/install.sh"
     BAD=$(mktemp -d)
