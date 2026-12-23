@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1 (2026-12-22)
+
+- Rebuilt on Clack 0.5.3. Commands, output and the queue are the same.
+
 ## 1.0.0 (2026-12-22)
 
 Smart Build is now one native program written in [Clack](https://github.com/michael-berardi/clack). Python is no

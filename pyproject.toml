@@ -7,4 +7,4 @@ backend-path = ["packaging"]
 
 [project]
 name = "smart-build"
-version = "1.0.0"
+version = "1.0.1"

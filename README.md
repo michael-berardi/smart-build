@@ -40,7 +40,7 @@ or `pipx uninstall smart-build` first, then the installer above.
 
 ### From source
 
-With [Clack](https://github.com/michael-berardi/clack) 0.5.2 or newer and a C compiler, from a checkout:
+With [Clack](https://github.com/michael-berardi/clack) 0.5.3 or newer and a C compiler, from a checkout:
 
 ```sh
 clack build --release .          # writes .clack-out/smart-build
