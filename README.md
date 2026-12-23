@@ -1,8 +1,10 @@
 # Smart Build
 
-Smart Build puts heavy builds in a line, so several terminals and coding agents can share one computer without slowing it to a crawl.
+Smart Build puts heavy builds in a queue, so several terminals and coding agents can share one computer without slowing it to a crawl.
 
 [Website](https://paretocybernetics.com/projects/smart-build/) · [Guide](docs/guide.md) · [Releases](https://github.com/michael-berardi/smart-build/releases) · [Changelog](CHANGELOG.md)
+
+When five agents start five builds at once, everything slows down, and so do the builds. Taking turns keeps your computer usable while they work.
 
 Put `smart-build --` in front of a build or test command. It waits for its turn, then runs as usual. A few builds run at once, but never two in the same project folder.
 
