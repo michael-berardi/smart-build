@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.2 (2026-12-23)
+
+- Rebuilt on Clack 0.6.1. Commands, output and the queue are the same.
+
 ## 1.0.1 (2026-12-22)
 
 - Rebuilt on Clack 0.5.3. Commands, output and the queue are the same.

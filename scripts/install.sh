@@ -5,7 +5,7 @@
 # program in ~/.smart-build/bin with a launcher in ~/.local/bin. Nothing else is needed or fetched.
 # No sudo, no shell profile edits; re-running upgrades in place, also from the 0.x Python versions.
 # Environment: SMART_BUILD_HOME (default ~/.smart-build), SMART_BUILD_BIN_DIR (default ~/.local/bin),
-# SMART_BUILD_VERSION (pin a version, e.g. 1.0.1), SMART_BUILD_RELEASE_BASE (download base override, used by tests).
+# SMART_BUILD_VERSION (pin a version, e.g. 1.0.2), SMART_BUILD_RELEASE_BASE (download base override, used by tests).
 set -eu
 
 REPO="michael-berardi/smart-build"
