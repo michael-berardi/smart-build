@@ -4,7 +4,7 @@ The details behind the [README](../README.md). New versions are covered in [Upda
 
 ## From source
 
-With [Clack](https://github.com/michael-berardi/clack) 0.6.1 or newer and a C compiler, from a checkout:
+With [Clack](https://github.com/michael-berardi/clack) 0.9.0 or newer and a C compiler, from a checkout:
 
 ```sh
 clack build --release .          # writes .clack-out/smart-build

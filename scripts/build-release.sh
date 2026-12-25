@@ -12,7 +12,7 @@ set -eu
 cd "$(dirname "$0")/.."
 OUT="${1:-dist/release}"
 CLACK_SOURCE="${CLACK_SOURCE:-../clack}"
-CLACK_REF="${CLACK_REF:-v0.6.1}"
+CLACK_REF="${CLACK_REF:-v0.9.0}"
 die() { echo "build-release: $*" >&2; exit 1; }
 [ "$(uname -s)" = Darwin ] || die "needs macOS, for the macOS build"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || die "the working tree has changes; build from a clean checkout"

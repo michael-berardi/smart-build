@@ -1,6 +1,6 @@
 // Command line values: durations, sizes, options and the text shown to people.
 
-pub fn version() -> String { "1.0.2" }
+pub fn version() -> String { "1.0.3" }
 
 pub fn usage() -> String {
     "usage: smart-build [options] [--] command [args...]\n       smart-build status [--json]\n       smart-build stats [--since DURATION] [--json]\n       smart-build update [--check | --skip | --auto on|off|status | --checks on|off | --rollback]"
