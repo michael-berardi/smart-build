@@ -5,7 +5,7 @@
 #   smart-build-<version>-linux-x86_64.tar.gz      static, runs on any distribution
 #   install.sh, install.ps1                        the installers
 #   SHA256SUMS                                     checksums of everything above
-# Usage: scripts/build-release.sh [out-dir]   (macOS, from a clean checkout of the release tag, with Docker running)
+# Usage: scripts/build-release.sh [out-dir]   (macOS, from a clean checkout of the release tag, with Linack, or Docker running)
 # Environment: CLACK_SOURCE (a Clack checkout, default ../clack), CLACK_REF (default the version pinned below),
 # SIGNING_IDENTITY and NOTARY_PROFILE (both required, unless SMART_BUILD_UNSIGNED=1 for a test build).
 set -eu
@@ -20,7 +20,11 @@ if [ -z "${SMART_BUILD_UNSIGNED:-}" ] && { [ -z "${SIGNING_IDENTITY:-}" ] || [ -
   die "set SIGNING_IDENTITY and NOTARY_PROFILE, or SMART_BUILD_UNSIGNED=1 for a test build"
 fi
 git -C "$CLACK_SOURCE" rev-parse -q --verify "$CLACK_REF^{commit}" >/dev/null || die "no $CLACK_REF in $CLACK_SOURCE; set CLACK_SOURCE to a Clack checkout"
-docker info >/dev/null 2>&1 || die "Docker is not running; the Linux programs are built in a container"
+# Linux containers run in Linack microVMs when linack is installed, else in Docker. CONTAINER_ENGINE=docker|linack chooses.
+ENGINE="${CONTAINER_ENGINE:-}"
+if [ -z "$ENGINE" ]; then ENGINE=docker; ! command -v linack >/dev/null 2>&1 || ENGINE=linack; fi
+command -v "$ENGINE" >/dev/null 2>&1 || die "needs $ENGINE; the Linux programs are built in a container"
+[ "$ENGINE" != docker ] || docker info >/dev/null 2>&1 || die "Docker is not running; the Linux programs are built in a container"
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' clack.toml)
 [ -n "$VERSION" ] || die "clack.toml names no version"
 
@@ -60,7 +64,8 @@ pack macos-universal "$STAGE/smart-build-macos"
 
 echo "== Linux"
 # One arm64 container builds both: the x86_64 program is cross-compiled, never emulated.
-COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" --exclude build -cf - clack smart-build | docker run --rm -i --platform linux/arm64 debian:bookworm-slim sh -euc '
+if [ "$ENGINE" = linack ]; then set -- --memory 6g; else set --; fi
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$STAGE" --exclude build -cf - clack smart-build | "$ENGINE" run --rm -i "$@" --platform linux/arm64 debian:bookworm-slim sh -euc '
   { apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev gcc-x86-64-linux-gnu libc6-dev-amd64-cross; } >/dev/null 2>&1
   # The cross libm.a is a linker script that names its parts by their native paths.
   mkdir -p /usr/lib/x86_64-linux-gnu && ln -sf /usr/x86_64-linux-gnu/lib/*.a /usr/lib/x86_64-linux-gnu/

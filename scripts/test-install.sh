@@ -4,7 +4,7 @@
 #   macOS: the published 0.4.0 (Python) updates itself to this release, rolls back, and updates again
 #   Linux: install on Debian (curl) and Alpine (wget only), arm64 and x86_64; on Debian also the behaviour suite
 #   Windows script: install.ps1 under PowerShell 7 (Linux container) prints the WSL route and fails; it installs nothing
-# Needs python3 (3.10+, for the server, the suite and 0.4.0), curl, docker and network access; uses shellcheck when available.
+# Needs python3 (3.10+, for the server, the suite and 0.4.0), curl, Linack or Docker, and network access; uses shellcheck when available.
 # Usage: scripts/test-install.sh [release-dir]   (default dist/release, as built by scripts/build-release.sh)
 # Environment: SMART_BUILD_TEST_PORT (default 18473) for the local release server.
 set -eu
@@ -20,7 +20,10 @@ say() { printf '%s\n' "$*"; }
 fail() { printf 'test-install: %s\n' "$*" >&2; exit 1; }
 has() { case "$1" in *"$2"*) ;; *) fail "$3: $1" ;; esac; }
 
-for t in python3 curl docker; do command -v "$t" >/dev/null 2>&1 || fail "needs $t"; done
+# Linux containers run in Linack microVMs when linack is installed, else in Docker. CONTAINER_ENGINE=docker|linack chooses.
+ENGINE="${CONTAINER_ENGINE:-}"
+if [ -z "$ENGINE" ]; then ENGINE=docker; ! command -v linack >/dev/null 2>&1 || ENGINE=linack; fi
+for t in python3 curl "$ENGINE"; do command -v "$t" >/dev/null 2>&1 || fail "needs $t"; done
 [ -f "$RELEASE/SHA256SUMS" ] || fail "no release in $RELEASE; build it with scripts/build-release.sh"
 if command -v shellcheck >/dev/null 2>&1; then
   shellcheck scripts/*.sh || fail "shellcheck reported problems"
@@ -31,7 +34,7 @@ fi
 VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' clack.toml)
 unset SMART_BUILD_HOME SMART_BUILD_BIN_DIR SMART_BUILD_VERSION SMART_BUILD_STATE_DIR SMART_BUILD_TICKET
 
-# The workspace lives under dist/ (gitignored): the Docker VM shares the checkout's path, not $TMPDIR.
+# The workspace lives under dist/ (gitignored): the container VM shares the checkout's path, not $TMPDIR.
 mkdir -p dist
 WORK=$(mktemp -d "$ROOT/dist/test-install.XXXXXX")
 SERVER_PID=""
@@ -159,7 +162,7 @@ old_env "$OSB" -q -- true || fail "$VERSION does not build after the upgrade"
 
 for arch in arm64 amd64; do
   say "== Linux $arch: Alpine (wget only) and Debian (curl), then the behaviour suite on the installed program"
-  docker run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT/scripts:/scripts:ro" alpine:3 sh -euc '
+  "$ENGINE" run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT/scripts:/scripts:ro" alpine:3 sh -euc '
     (cd /www && busybox httpd -p 127.0.0.1:8000 2>/dev/null || { apk add -q busybox-extras >/dev/null 2>&1; httpd -p 127.0.0.1:8000 -h /www; })
     ! command -v curl >/dev/null
     SMART_BUILD_RELEASE_BASE=http://127.0.0.1:8000/good sh /scripts/install.sh | tail -3
@@ -167,7 +170,7 @@ for arch in arm64 amd64; do
     if out=$("$HOME/.local/bin/smart-build" update --check 2>&1); then echo "update --check passed without curl" >&2; exit 1; fi
     case "$out" in *curl*) ;; *) echo "the missing curl is not named: $out" >&2; exit 1 ;; esac
   '
-  docker run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT:/src:ro" python:3.13-slim-bookworm sh -euc '
+  "$ENGINE" run --rm --platform "linux/$arch" -v "$WORK/www:/www:ro" -v "$ROOT:/src:ro" python:3.13-slim-bookworm sh -euc '
     (apt-get update -qq && apt-get install -y -qq curl git procps) >/dev/null 2>&1
     useradd -m tester; cp -R /src/tests /src/src /src/c /src/README.md /src/PRIVACY.md /src/docs /src/skills /src/bench /src/packaging /src/scripts /home/tester/
     chown -R tester /home/tester; cd /home/tester
@@ -185,8 +188,9 @@ done
 # PowerShell 7 tests run in a small local image: ubuntu:24.04 plus Microsoft's official tarball.
 PS_VERSION=7.4.6
 PWSH_IMAGE="pwsh-install-test:$PS_VERSION"
-if ! docker image inspect "$PWSH_IMAGE" >/dev/null 2>&1; then
-  docker build -q -t "$PWSH_IMAGE" - >/dev/null <<DOCKERFILE || fail "cannot build the PowerShell $PS_VERSION test image"
+if [ "$ENGINE" = linack ] || ! "$ENGINE" image inspect "$PWSH_IMAGE" >/dev/null 2>&1; then
+  mkdir -p "$WORK/pwsh-image"
+  cat >"$WORK/pwsh-image/Dockerfile" <<DOCKERFILE
 FROM ubuntu:24.04
 RUN apt-get update -qq && apt-get install -y -qq ca-certificates curl libicu74 >/dev/null \\
  && case "\$(uname -m)" in aarch64) a=arm64 ;; x86_64) a=x64 ;; *) echo "unsupported CPU \$(uname -m)" >&2; exit 1 ;; esac \\
@@ -194,16 +198,17 @@ RUN apt-get update -qq && apt-get install -y -qq ca-certificates curl libicu74 >
  && mkdir -p /opt/powershell && tar -xzf /tmp/ps.tgz -C /opt/powershell && chmod +x /opt/powershell/pwsh \\
  && ln -s /opt/powershell/pwsh /usr/bin/pwsh && rm /tmp/ps.tgz
 DOCKERFILE
+  "$ENGINE" build -t "$PWSH_IMAGE" "$WORK/pwsh-image" >/dev/null || fail "cannot build the PowerShell $PS_VERSION test image"
 fi
 say "== install.ps1 under PowerShell 7 (Linux container): WSL route, non-zero exit"
-if out=$(docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -File /rel/install.ps1 2>&1); then
+if out=$("$ENGINE" run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -File /rel/install.ps1 2>&1); then
   fail "install.ps1 exited 0; it must explain the WSL route and exit non-zero"
 fi
 case "$out" in *WSL*) ;; *) fail "install.ps1 does not mention WSL: $out" ;; esac
 case "$out" in *install.sh*) ;; *) fail "install.ps1 does not print the WSL one-liner: $out" ;; esac
 
 say "== install.ps1 under iex: the session survives, nothing leaks"
-out=$(docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
+out=$("$ENGINE" run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
   $before = $ErrorActionPreference
   try { Invoke-Expression (Get-Content /rel/install.ps1 -Raw) } catch { Write-Host "caught: $($_.Exception.Message)" }
   if ($ErrorActionPreference -ne $before) { Write-Host "LEAK: ErrorActionPreference changed" }
@@ -214,7 +219,7 @@ case "$out" in *LEAK*) fail "install.ps1 leaked into the session: $out" ;; esac
 case "$out" in *"caught: Smart Build has no native Windows build"*) ;; *) fail "install.ps1 did not throw the expected error: $out" ;; esac
 
 say "== PSScriptAnalyzer (skipped when it does not install)"
-if ! docker run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
+if ! "$ENGINE" run --rm -v "$WORK/www/good:/rel:ro" "$PWSH_IMAGE" pwsh -NoProfile -Command '
   try { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -ErrorAction Stop }
   catch { Write-Host "PSScriptAnalyzer unavailable; skipping"; exit 0 }
   $issues = @(Invoke-ScriptAnalyzer -Path /rel/install.ps1)
