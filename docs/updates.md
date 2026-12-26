@@ -12,7 +12,7 @@ On a terminal, after `smart-build status` or `smart-build --version`, Smart Buil
 standard error:
 
 ```text
-smart-build 1.1.0 available (you have 1.0.3) · run: smart-build update
+smart-build 1.1.0 available (you have 1.0.4) · run: smart-build update
 turn on automatic updates: smart-build update --auto on · skip: smart-build update --skip
 ```
 
