@@ -1,12 +1,22 @@
 # Smart Build
 
-Smart Build puts heavy builds in a queue, so several terminals and coding agents can share one computer without slowing it to a crawl.
+Let five coding agents build without bringing your computer to a crawl. One queue, one build per folder, no background service.
 
-[Website](https://paretocybernetics.com/projects/smart-build/) · [Guide](docs/guide.md) · [Releases](https://github.com/michael-berardi/smart-build/releases) · [Changelog](CHANGELOG.md)
+**One program of about 400 KB: add `smart-build --` to a command and it waits its turn.**
 
-When five agents start five builds at once, everything slows down, and so do the builds. Taking turns keeps your computer usable while they work.
+[Website](https://paretocybernetics.com/projects/smart-build/) · [Guide](docs/guide.md) · [Design](docs/DESIGN.md) · [Releases](https://github.com/michael-berardi/smart-build/releases) · [Changelog](CHANGELOG.md)
 
-Put `smart-build --` in front of a build or test command. It waits for its turn, then runs as usual. A few builds run at once, but never two in the same project folder.
+## Why Smart Build
+
+Five agents starting five builds at once slow everything down, including the builds. Taking turns keeps your computer usable while they work.
+
+| Without a queue | With Smart Build |
+|---|---|
+| Every build starts immediately | A limit based on processors and memory, or your own |
+| Two builds collide in one project folder | Never two in the same folder |
+| Agents repeat an identical build | Waiting duplicates can share one run |
+| A stopped build leaves processes behind | Its process group is stopped with it |
+| A crash leaves a stale lock | The system releases the locks |
 
 ## Install
 
@@ -16,8 +26,6 @@ You need macOS 13 or newer, or Linux on a 64-bit Intel, AMD or ARM processor. On
 curl -fsSL https://github.com/michael-berardi/smart-build/releases/latest/download/install.sh | sh
 ```
 
-It is one small program of about 400 KB. Nothing keeps running in the background.
-
 ## First use
 
 ```sh
@@ -26,23 +34,25 @@ smart-build -- cargo build --release
 smart-build status
 ```
 
-You see the output of your command and get its exit status. While it waits, Smart Build says so. `smart-build status` shows what is running and what is waiting.
+You see the output of your command and get its exit status. While it waits, Smart Build says so. The last command shows what is running and what is waiting.
 
-## What it does
+## What you can do
 
-- **Limits builds to what your computer can handle.** It looks at your processors and memory, and you can set the limit yourself.
-- **Keeps the order fair.** Builds run in the order they arrive. If one has to wait for its project, the next one can go ahead.
-- **Avoids double work.** With `--coalesce`, two agents that ask for the same build in the same folder while it is waiting share one run.
-- **Cleans up.** If you stop a build or it runs out of time, everything it started is stopped too, except programs that detach themselves.
-- **Recovers from crashes.** A crash never leaves the line stuck.
+- **Keep the order fair.** Builds run in the order they arrive. If one has to wait for its project, the next one can go ahead.
+- **Give big jobs more room.** A release build can take two slots with `--weight 2`.
+- **Share duplicate builds.** With `--coalesce`, two agents asking for the same waiting build in the same folder share one run.
+- **Set deadlines.** Cap how long a command runs, or how long it may wait.
+- **See where time goes.** `smart-build stats` summarizes completed builds and waits.
+- **Teach your agent.** Give it [this skill](skills/smart-build/SKILL.md), or tell it to prefix heavy commands.
 
-Use it for builds, full test runs, packaging and deploys. Do not use it for development servers or file watchers. They never finish, so they would hold their place forever.
+[All options and exit codes](docs/guide.md#use)
 
-[All options and exit codes](docs/guide.md#use) · [How it works](docs/DESIGN.md)
+## Compatibility and limitations
 
-## Use it with agents
-
-Give your agent [this skill](skills/smart-build/SKILL.md), or tell it to put `smart-build --` in front of heavy commands.
+- Use it for builds, full test runs, packaging and deploys.
+- Do not wrap development servers or file watchers. They never finish, so they hold their place forever.
+- Programs that detach themselves are not stopped with the build.
+- Each user has a separate queue, stored on a local disk.
 
 ## Privacy
 
