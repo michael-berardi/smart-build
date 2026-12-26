@@ -5,7 +5,7 @@
 ```sh
 clack build --release . && clack test .
 python3 -m unittest discover -s tests   # drives .clack-out/smart-build
-./scripts/test-linux.sh   # the same suite on Linux, in Docker
+./scripts/test-linux.sh   # the same suite on Linux, in Linack or Docker
 ```
 
 The tests start real processes and take real locks in a temporary folder. The optional neutrality audit reads `OSS_PRIVATE_TERMS` when configured.

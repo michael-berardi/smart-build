@@ -113,8 +113,8 @@ systems. Each user on a machine has their own queue.
 ```sh
 clack build --release . && clack test .
 python3 -m unittest discover -s tests   # drives the built program; Python is needed only here
-./scripts/test-linux.sh       # requires Docker; may start Colima
-./scripts/test-install.sh     # macOS, Ubuntu and PowerShell; requires Docker
+./scripts/test-linux.sh       # uses Linack if present, otherwise Docker
+./scripts/test-install.sh     # macOS, Ubuntu and PowerShell; requires Linack or Docker
 python3 bench/compare.py      # isolated synthetic workloads
 ```
 
