@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.8 (2027-01-02)
+
+### Changed
+
+- Rebuilt on Clack 0.12.0. The commands work as before.
+
 ## 1.0.7 (2026-12-29)
 
 ### Changed
